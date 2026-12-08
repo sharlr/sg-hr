@@ -7,7 +7,7 @@ import { ReactNode, useEffect, useRef, useState } from 'react';
 import { NAV } from '@/lib/nav';
 import { Locale, useI18n } from '@/lib/i18n';
 import { useSession } from '@/lib/session';
-import { api } from '@/lib/api';
+import { api, loginPath } from '@/lib/api';
 import { SIDEBARS, useCompany, useTheme } from '@/lib/theme';
 import { Button, Field, Input, Loading, Modal, useToast } from './ui';
 
@@ -91,7 +91,7 @@ function UserMenu({ initials }: { initials: string }) {
   const [pwd, setPwd] = useState<{ current: string; next: string } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
   useOutside(ref, () => setOpen(false));
-  const logout = async () => { await api.post('auth/logout').catch(() => undefined); location.href = '/login'; };
+  const logout = async () => { await api.post('auth/logout').catch(() => undefined); location.href = loginPath(); };
   return (
     <div ref={ref} className="relative">
       <button onClick={() => setOpen((o) => !o)} aria-haspopup="menu" aria-label={me?.user.name} className="ms-1 flex h-9 w-9 items-center justify-center rounded-full bg-amber-600 text-sm font-semibold text-white ring-2 ring-white hover:opacity-90">{initials.slice(0, 1)}</button>
@@ -194,7 +194,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [mobile, setMobile] = useState(false);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   const [version, setVersion] = useState('');
-  useEffect(() => { if (!loading && !me) location.href = `/login?next=${encodeURIComponent(pathname)}`; }, [loading, me, pathname]);
+  useEffect(() => { if (!loading && !me) location.href = `${loginPath()}?next=${encodeURIComponent(pathname)}`; }, [loading, me, pathname]);
   useEffect(() => setMobile(false), [pathname]);
   useEffect(() => {
     try { setOpenGroups(JSON.parse(localStorage.getItem('s3_nav_open') || '{}')); } catch { /* ignore */ }
@@ -205,7 +205,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const nav = NAV.map((g) => ({ ...g, items: g.items.filter((i) => can(i.perm) && (!i.feature || me.tenant.features.includes(i.feature))) })).filter((g) => g.items.length);
   const isActive = (href: string) => pathname === href || (href !== '/attendance' && pathname.startsWith(href + '/'));
   const groupOpen = (g: { group: string; items: { href: string }[] }) => openGroups[g.group] ?? g.items.some((i) => isActive(i.href));
-  const logout = async () => { await api.post('auth/logout').catch(() => undefined); location.href = '/login'; };
+  const logout = async () => { await api.post('auth/logout').catch(() => undefined); location.href = loginPath(); };
   const initials = me.user.name.split(' ').map((x) => x[0]).slice(0, 2).join('').toUpperCase();
   return (
     <div className="flex min-h-screen">

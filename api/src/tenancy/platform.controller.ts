@@ -8,8 +8,11 @@ import { ProvisioningService } from './provisioning.service';
 import { forbidden } from '../common/errors';
 import { parse } from '../common/validation';
 
+const RESERVED = new Set(['login', 'api', 'dashboard', 'admin', 'attendance', 'clients', 'documents', 'gps', 'hr', 'imports', 'incidents', 'patrols', 'payroll', 'planning', 'posts', 'recruitment', 'reports', 'sites']);
+
 const CreateTenant = z.object({
-  code: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{1,30}$/),
+  // reserved = first URL segments of the web app (web/src/middleware.ts); a tenant with such a code could not log in at /<code>
+  code: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{1,30}$/).refine((c) => !RESERVED.has(c.toLowerCase()), 'Reserved code'),
   name: z.string().min(2),
   adminEmail: z.string().email(),
   adminPassword: z.string().min(10),

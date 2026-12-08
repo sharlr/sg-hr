@@ -4,12 +4,15 @@ export class ApiError extends Error {
   constructor(public status: number, public code: string, message: string, public details?: unknown) { super(message); }
 }
 
+/** Login page of the last tenant used on this browser (https://host/<tenant>), else the generic /login. */
+export const loginPath = () => '/' + ((typeof window !== 'undefined' && localStorage.getItem('s3_tenant')) || 'login');
+
 async function parse(res: Response) {
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   if (!res.ok) {
     const d = (typeof data === 'object' && data) || {};
-    if (res.status === 401 && typeof window !== 'undefined' && !location.pathname.startsWith('/login')) location.href = `/login?next=${encodeURIComponent(location.pathname)}`;
+    if (res.status === 401 && typeof window !== 'undefined' && !location.pathname.startsWith('/login')) location.href = `${loginPath()}?next=${encodeURIComponent(location.pathname)}`;
     throw new ApiError(res.status, (d as { error?: string }).error || 'HTTP_ERROR', (d as { message?: string }).message || String(data).slice(0, 200), (d as { details?: unknown }).details);
   }
   return data;

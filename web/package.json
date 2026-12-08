@@ -2,9 +2,15 @@
   "name": "s3-web",
   "version": "1.0.0",
   "private": true,
-  "scripts": { "dev": "next dev -p 3000", "build": "next build", "start": "node .next/standalone/server.js" },
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "node .next/standalone/server.js"
+  },
   "dependencies": {
+    "@types/leaflet": "^1.9.20",
     "clsx": "2.1.1",
+    "leaflet": "^1.9.4",
     "lucide-react": "0.511.0",
     "next": "15.3.3",
     "react": "19.1.0",

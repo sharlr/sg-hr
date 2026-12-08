@@ -5,6 +5,8 @@ import { config } from '../config';
 import { TenantClients } from '../tenancy/tenant-clients.service';
 import { calculatePeriod } from '../modules/payroll-engine';
 import { applyImport } from '../modules/imports-apply';
+import { ControlDb } from '../tenancy/control-db.service';
+import { relocateDemoSites, simulateDemoGps } from '../seed/demo-geo';
 
 export interface TenantJob { tenant: string; userName: string; [k: string]: unknown }
 
@@ -19,7 +21,9 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   queues: Record<string, Queue> = {};
   private workers: Worker[] = [];
 
-  constructor(private clients: TenantClients) {}
+  private demoTimer?: NodeJS.Timeout;
+
+  constructor(private clients: TenantClients, private control: ControlDb) {}
 
   onModuleInit() {
     this.connection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
@@ -57,6 +61,24 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
       return applyImport(db, job.data.jobId as string, job.data.userName, (job.data.rowIds as string[] | undefined) ?? undefined, job.data.perms as string[]);
     });
     this.log.log('Workers started (payroll, imports)');
+    this.startDemoGps();
+  }
+
+  /** DEMO tenants only: put sites on real Djibouti places once, then keep live GPS positions fresh every 5 minutes. */
+  private startDemoGps() {
+    let relocated = false;
+    const tick = async () => {
+      try {
+        for (const t of await this.control.tenant.findMany({ where: { isDemo: true, status: 'ACTIVE' } })) {
+          const db = this.clients.forDb(t.dbName);
+          if (!relocated) await relocateDemoSites(db);
+          await simulateDemoGps(db);
+        }
+        relocated = true;
+      } catch (e) { this.log.warn(`demo GPS: ${(e as Error).message}`); }
+    };
+    void tick();
+    this.demoTimer = setInterval(tick, 5 * 60000);
   }
 
   async health() {
@@ -64,6 +86,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    clearInterval(this.demoTimer);
     await Promise.all(this.workers.map((w) => w.close()));
     await Promise.all(Object.values(this.queues).map((q) => q.close()));
     await this.connection?.quit();

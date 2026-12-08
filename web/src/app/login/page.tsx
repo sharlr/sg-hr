@@ -12,7 +12,13 @@ export default function LoginPage() {
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [brand, setBrand] = useState<{ vendorName: string; version: string } | null>(null);
-  useEffect(() => { fetch('/api/auth/branding').then((r) => r.json()).then(setBrand).catch(() => undefined); }, []);
+  // https://host/<tenant> (rewritten to this page by middleware): organisation comes from the URL and is locked
+  const [fixedTenant, setFixedTenant] = useState('');
+  useEffect(() => {
+    fetch('/api/auth/branding').then((r) => r.json()).then(setBrand).catch(() => undefined);
+    const seg = location.pathname.split('/')[1] || '';
+    if (seg && seg !== 'login') { const code = seg.toUpperCase(); setFixedTenant(code); setForm((f) => ({ ...f, tenant: code, email: code === 'DEMO' ? f.email : '' })); }
+  }, []);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true); setErr('');
@@ -20,6 +26,7 @@ export default function LoginPage() {
     setBusy(false);
     if (!r.ok) { const d = await r.json().catch(() => ({})); setErr(d.error === 'TOO_MANY_ATTEMPTS' ? d.message : t('auth.invalid')); return; }
     const d = await r.json();
+    if (fixedTenant) localStorage.setItem('s3_tenant', fixedTenant.toLowerCase()); else localStorage.removeItem('s3_tenant');
     if (d.user?.locale && d.user.locale !== locale) setLocale(d.user.locale);
     const next = new URLSearchParams(location.search).get('next');
     location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : '/dashboard';
@@ -35,15 +42,15 @@ export default function LoginPage() {
         <form onSubmit={submit} className="w-full max-w-sm space-y-4">
           <div className="flex items-center justify-between"><h2 className="text-xl font-semibold text-navy">{t('auth.title')}</h2>
             <select aria-label={t('shell.language')} value={locale} onChange={(e) => setLocale(e.target.value as Locale)} className="rounded border border-slate-300 bg-white px-2 py-1 text-sm"><option value="fr">FR</option><option value="en">EN</option><option value="ar">AR</option></select></div>
-          <Field label={t('auth.tenant')} required><Input value={form.tenant} onChange={(e) => setForm({ ...form, tenant: e.target.value.toUpperCase() })} autoComplete="organization" /></Field>
+          <Field label={t('auth.tenant')} required><Input value={form.tenant} readOnly={!!fixedTenant} className={fixedTenant ? 'bg-slate-100' : undefined} onChange={(e) => setForm({ ...form, tenant: e.target.value.toUpperCase() })} autoComplete="organization" /></Field>
           <Field label={t('auth.email')} required><Input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} autoComplete="username" /></Field>
           <Field label={t('auth.password')} required><Input type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="current-password" /></Field>
           {err && <p role="alert" className="rounded bg-crit-50 px-3 py-2 text-sm text-crit-700">{err}</p>}
           <Button variant="primary" type="submit" loading={busy} className="w-full">{t('auth.submit')}</Button>
-          <div className="rounded-md border border-slate-200 bg-white p-3 text-xs text-slate-600">
+          {(!fixedTenant || fixedTenant === 'DEMO') && <div className="rounded-md border border-slate-200 bg-white p-3 text-xs text-slate-600">
             <p className="mb-1 font-semibold text-navy">{t('auth.demoAccounts')}</p>
             <div className="grid grid-cols-1 gap-0.5">{DEMO.map(([e, r]) => <button type="button" key={e} className="text-start hover:text-teal-700" onClick={() => setForm({ ...form, tenant: 'DEMO', email: e })}><span className="font-mono">{e}</span> — {r}</button>)}</div>
-          </div>
+          </div>}
         </form>
       </div>
     </div>

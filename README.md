@@ -48,6 +48,10 @@ open http://127.0.0.1:4300/api/docs   # Swagger
 
 Secrets are in `.env`, which is generated locally and git-ignored. PostgreSQL and Redis are **not** published to the host.
 
+## Production on a VPS
+
+See [docs/deploy-vps.md](docs/deploy-vps.md) for Nginx, HTTPS, one login URL per organisation (`https://hr.nexusrajan.com/<tenant>`), and how to create organisations.
+
 ### DEMO accounts (tenant code `DEMO`, password from `.env` `DEMO_PASSWORD`, default `Demo@2026!`)
 | Email | Role |
 |---|---|

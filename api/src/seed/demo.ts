@@ -9,6 +9,7 @@ import { addDays, d, localToUtc, ymd } from '../common/dates';
 import { calculatePeriod } from '../modules/payroll-engine';
 import { transmitToPayroll } from '../modules/qualification';
 import { calculateOvertime } from '../modules/attendance';
+import { demoSitePlace, simulateDemoGps } from './demo-geo';
 
 let seed = 20261208;
 const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
@@ -49,8 +50,9 @@ export async function seedDemo(db: TenantDb, opts: { password: string }) {
     const client = await db.client.create({ data: { code: `CL${String(i).padStart(3, '0')}`, name: `${pick(NAMES)} ${pick(SECTORS)} ${i} (fictif)`, contactName: `${pick(FIRST_M)} ${pick(LAST)}`, phone: `+253 21 ${int(10, 99)} ${int(10, 99)} ${int(10, 99)}`, email: `contact${i}@client-demo.invalid`, contractRef: `CTR-CLI-${2024 + (i % 3)}-${i}` } });
     const nSites = i <= 25 ? 2 : 1;
     for (let s = 1; s <= nSites; s++) {
-      const lat = 11.55 + rnd() * 0.08, lng = 43.1 + rnd() * 0.1;
-      const site = await db.clientSite.create({ data: { clientId: client.id, code: `${client.code}-S${s}`, name: `Site ${s} — ${client.name.split(' (')[0]}`, city: i % 9 === 0 ? 'Ali Sabieh' : 'Djibouti', address: `Quartier ${int(1, 7)}, lot ${int(1, 300)} (fictif)`, latitude: lat, longitude: lng } });
+      const place = demoSitePlace(sites.length); // real Djibouti place, same order as relocateDemoSites (site code)
+      const lat = place.latitude, lng = place.longitude;
+      const site = await db.clientSite.create({ data: { clientId: client.id, code: `${client.code}-S${s}`, name: `Site ${s} — ${client.name.split(' (')[0]}`, city: place.city, address: `${place.label}, lot ${int(1, 300)} (fictif)`, latitude: lat, longitude: lng } });
       sites.push({ id: site.id, lat, lng });
       const nPosts = i <= 10 ? 2 : 1;
       for (let p = 1; p <= nPosts; p++) {
@@ -260,9 +262,7 @@ export async function seedDemo(db: TenantDb, opts: { password: string }) {
   // ── Product extensions: incidents / patrols / GPS ──
   for (let i = 0; i < 12; i++) await db.incident.create({ data: { reference: `INC-${year}-${String(i + 1).padStart(4, '0')}`, siteId: pick(sites).id, occurredAt: addDays(new Date(), -int(0, 40)), category: pick(['INTRUSION', 'THEFT', 'DAMAGE', 'MEDICAL', 'OTHER']), severity: pick(['LOW', 'LOW', 'MEDIUM', 'HIGH']), description: 'Incident fictif de démonstration', status: pick(['OPEN', 'INVESTIGATING', 'CLOSED']), reportedBy: 'Contrôleur terrain (démo)' } });
   for (let i = 0; i < 6; i++) await db.patrol.create({ data: { siteId: sites[i].id, code: `PAT-${i + 1}`, name: `Ronde périmétrique ${i + 1}`, checkpoints: ['Portail', 'Parking', 'Entrepôt', 'Clôture Est'], frequencyMinutes: 120 } });
-  const onShift = planned.filter((a) => a.startAt <= now && a.endAt >= now).slice(0, 25);
-  const siteOf = new Map(posts.map((p) => [p.id, sites.find((s) => s.id === p.siteId)!]));
-  await db.gpsPing.createMany({ data: onShift.map((a, i) => { const s = siteOf.get(a.postId)!; const far = i % 6 === 0; return { employeeId: a.employeeId, latitude: s.lat + (far ? 0.01 : 0.0004), longitude: s.lng + (far ? 0.01 : 0.0003), accuracyM: 15, at: new Date(now.getTime() - int(1, 20) * 60000), shiftAssignmentId: a.id, consentRef: 'CONSENT-DEMO-2026' }; }) });
+  await simulateDemoGps(db, now);
 
   // ── Payroll: M-2 and M-1 calculated, approved and CLOSED; current month OPEN ──
   const periods = [];
