@@ -39,4 +39,4 @@
 | 3.3 | Rebuild + redeploy, verify; UI layout fixes (top bar, reference fields) | ✅ Done |
 | 3.4 | Capture 59 screenshots (French, headless Chrome) | ✅ Done |
 | 3.5 | Professional French user guide — PDF (docs/guide/Guide_Utilisateur_Super_Gestion_HR.pdf) | ✅ Done |
-| 3.6 | Push to https://github.com/sharlr/sg-hr (no secrets) | ⏳ Pending |
+| 3.6 | Pushed to https://github.com/sharlr/sg-hr (commit 3dcd868, no secrets) | ✅ Done |
