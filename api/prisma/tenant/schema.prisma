@@ -1,0 +1,1289 @@
+// Super Gestion - HR — TENANT database schema.
+// Each tenant has its own PostgreSQL database built from this schema.
+// Critical invariants are also enforced by raw SQL appended to the migration
+// (partial unique indexes, CHECK constraints, payroll period lock triggers, PostGIS).
+
+generator client {
+  provider      = "prisma-client-js"
+  output        = "../../generated/tenant"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("TENANT_DATABASE_URL")
+}
+
+// ───────────────────────────── Security / platform ─────────────────────────────
+
+model User {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  locale       String    @default("fr")
+  active       Boolean   @default(true)
+  employeeId   String?   @unique
+  employee     Employee? @relation(fields: [employeeId], references: [id])
+  // Data scope: null = all; otherwise restrict to listed companies/establishments/departments
+  scopeCompanyIds       String[] @default([])
+  scopeEstablishmentIds String[] @default([])
+  scopeDepartmentIds    String[] @default([])
+  mustChangePassword    Boolean  @default(false)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  roles        UserRole[]
+  notifications Notification[]
+}
+
+model Role {
+  id          String     @id @default(uuid())
+  code        String     @unique
+  name        String
+  description String?
+  permissions String[]
+  system      Boolean    @default(false)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  users       UserRole[]
+}
+
+model UserRole {
+  userId String
+  roleId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+}
+
+model LoginEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  email     String
+  success   Boolean
+  reason    String?
+  ip        String?
+  userAgent String?
+  at        DateTime @default(now())
+
+  @@index([email, at])
+}
+
+model AuditEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  userName  String?
+  action    String
+  entity    String
+  entityId  String?
+  oldValues Json?
+  newValues Json?
+  reason    String?
+  ip        String?
+  at        DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([at])
+  @@index([userId])
+}
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  body      String?
+  link      String?
+  level     String   @default("info")
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+  updatedBy String?
+}
+
+model Document {
+  id           String   @id @default(uuid())
+  ownerType    String // EMPLOYEE, CANDIDATE, CONTRACT, DEPARTURE, PAYROLL_PERIOD, GENERAL
+  ownerId      String?
+  employeeId   String?
+  employee     Employee? @relation(fields: [employeeId], references: [id])
+  category     String
+  title        String
+  fileName     String
+  mimeType     String
+  size         Int
+  storagePath  String
+  sha256       String
+  confidential Boolean  @default(false)
+  archived     Boolean  @default(false)
+  createdBy    String?
+  createdAt    DateTime @default(now())
+
+  @@index([ownerType, ownerId])
+}
+
+// ───────────────────────────── Organisation ─────────────────────────────
+
+model Company {
+  id             String          @id @default(uuid())
+  code           String          @unique
+  name           String
+  legalForm      String?
+  taxId          String?
+  socialSecurityNo String?
+  address        String?
+  currency       String          @default("DJF")
+  active         Boolean         @default(true)
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  establishments Establishment[]
+  employees      Employee[]
+}
+
+model Establishment {
+  id          String       @id @default(uuid())
+  companyId   String
+  company     Company      @relation(fields: [companyId], references: [id])
+  code        String       @unique
+  name        String
+  city        String?
+  address     String?
+  active      Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  departments Department[]
+  employees   Employee[]
+}
+
+model Department {
+  id              String        @id @default(uuid())
+  establishmentId String
+  establishment   Establishment @relation(fields: [establishmentId], references: [id])
+  code            String        @unique
+  name            String
+  active          Boolean       @default(true)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  employees       Employee[]
+}
+
+model ProfessionalCategory {
+  id        String     @id @default(uuid())
+  code      String     @unique
+  name      String
+  minSalary Decimal?   @db.Decimal(14, 2)
+  active    Boolean    @default(true)
+  employees Employee[]
+  positions Position[]
+}
+
+model Position {
+  id         String                @id @default(uuid())
+  code       String                @unique
+  title      String
+  categoryId String?
+  category   ProfessionalCategory? @relation(fields: [categoryId], references: [id])
+  active     Boolean               @default(true)
+  employees  Employee[]
+  requisitions JobRequisition[]
+}
+
+model Client {
+  id        String       @id @default(uuid())
+  code      String       @unique
+  name      String
+  contactName String?
+  phone     String?
+  email     String?
+  address   String?
+  contractRef String?
+  active    Boolean      @default(true)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+  sites     ClientSite[]
+}
+
+model ClientSite {
+  id        String         @id @default(uuid())
+  clientId  String
+  client    Client         @relation(fields: [clientId], references: [id])
+  code      String         @unique
+  name      String
+  address   String?
+  city      String?
+  latitude  Decimal?       @db.Decimal(9, 6)
+  longitude Decimal?       @db.Decimal(9, 6)
+  geofenceRadiusM Int      @default(150)
+  active    Boolean        @default(true)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+  posts     SecurityPost[]
+  patrols   Patrol[]
+  incidents Incident[]
+}
+
+model SecurityPost {
+  id          String                @id @default(uuid())
+  siteId      String
+  site        ClientSite            @relation(fields: [siteId], references: [id])
+  code        String                @unique
+  name        String
+  postType    String                @default("STATIC") // STATIC, PATROL, RECEPTION, CCTV
+  armed       Boolean               @default(false)
+  description String?
+  active      Boolean               @default(true)
+  requirements StaffingRequirement[]
+  assignments ScheduleAssignment[]
+  observations ControlObservation[]
+}
+
+// ───────────────────────────── Employees / HR ─────────────────────────────
+
+model Employee {
+  id              String                @id @default(uuid())
+  matricule       String                @unique
+  lastName        String
+  firstName       String
+  gender          String?
+  birthDate       DateTime?             @db.Date
+  birthPlace      String?
+  nationality     String?
+  maritalStatus   String?
+  childrenCount   Int                   @default(0)
+  email           String?
+  phone           String?
+  address         String?
+  emergencyContact String?
+  idDocType       String?
+  idDocNumber     String?
+  idDocExpiry     DateTime?             @db.Date
+  bankName        String?
+  bankAccount     String?
+  companyId       String
+  company         Company               @relation(fields: [companyId], references: [id])
+  establishmentId String
+  establishment   Establishment         @relation(fields: [establishmentId], references: [id])
+  departmentId    String?
+  department      Department?           @relation(fields: [departmentId], references: [id])
+  positionId      String?
+  position        Position?             @relation(fields: [positionId], references: [id])
+  categoryId      String?
+  category        ProfessionalCategory? @relation(fields: [categoryId], references: [id])
+  managerId       String?
+  manager         Employee?             @relation("Manager", fields: [managerId], references: [id])
+  reports         Employee[]            @relation("Manager")
+  hireDate        DateTime              @db.Date
+  exitDate        DateTime?             @db.Date
+  status          String                @default("ACTIVE") // ACTIVE, SUSPENDED, EXITED
+  baseSalary      Decimal               @default(0) @db.Decimal(14, 2)
+  extraFields     Json?
+  candidateId     String?               @unique
+  archived        Boolean               @default(false)
+  deletedAt       DateTime?
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  user            User?
+  history         EmployeeHistory[]
+  contracts       Contract[]
+  documents       Document[]
+  disciplinary    DisciplinaryRecord[]
+  departures      Departure[]
+  onboarding      OnboardingTask[]
+  assignments     ScheduleAssignment[]
+  attendance      AttendanceEvent[]
+  absences        Absence[]
+  replacementsDone Replacement[]        @relation("ReplacementEmployee")
+  overtime        Overtime[]
+  leaveBalances   LeaveBalance[]
+  leaveRequests   LeaveRequest[]
+  trainingNeeds   TrainingNeed[]
+  trainingAttendance TrainingAttendance[]
+  certifications  Certification[]
+  competencies    EmployeeCompetency[]
+  reviews         PerformanceReview[]
+  fixedElements   EmployeeFixedElement[]
+  payrollVariables PayrollVariable[]
+  payslips        Payslip[]
+  teamMembers     TeamMember[]
+  gpsPings        GpsPing[]
+
+  @@index([companyId, establishmentId, departmentId])
+  @@index([status])
+  @@index([lastName, firstName])
+}
+
+// Every dated, attributable change to an employee (hire, transfer, salary, position, exit...)
+model EmployeeHistory {
+  id            String   @id @default(uuid())
+  employeeId    String
+  employee      Employee @relation(fields: [employeeId], references: [id])
+  kind          String // HIRE, TRANSFER, SALARY_CHANGE, POSITION_CHANGE, STATUS_CHANGE, EXIT, UPDATE
+  effectiveDate DateTime @db.Date
+  oldValues     Json?
+  newValues     Json?
+  reason        String?
+  createdBy     String?
+  createdAt     DateTime @default(now())
+
+  @@index([employeeId, effectiveDate])
+}
+
+model ContractType {
+  id              String     @id @default(uuid())
+  code            String     @unique
+  name            String
+  requiresEndDate Boolean    @default(false)
+  defaultProbationDays Int   @default(0)
+  active          Boolean    @default(true)
+  contracts       Contract[]
+}
+
+model Contract {
+  id               String              @id @default(uuid())
+  reference        String              @unique
+  employeeId       String
+  employee         Employee            @relation(fields: [employeeId], references: [id])
+  contractTypeId   String
+  contractType     ContractType        @relation(fields: [contractTypeId], references: [id])
+  startDate        DateTime            @db.Date
+  endDate          DateTime?           @db.Date
+  probationEndDate DateTime?           @db.Date
+  baseSalary       Decimal             @db.Decimal(14, 2)
+  weeklyHours      Decimal             @default(48) @db.Decimal(5, 2)
+  jobTitle         String?
+  status           String              @default("ACTIVE") // DRAFT, ACTIVE, ENDED, TERMINATED
+  renewalOfId      String?
+  renewalOf        Contract?           @relation("Renewal", fields: [renewalOfId], references: [id])
+  renewals         Contract[]          @relation("Renewal")
+  signedDocumentId String?
+  notes            String?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  amendments       ContractAmendment[]
+  payslips         Payslip[]
+
+  @@index([employeeId, startDate, endDate])
+}
+
+model ContractAmendment {
+  id            String    @id @default(uuid())
+  contractId    String
+  contract      Contract  @relation(fields: [contractId], references: [id])
+  effectiveDate DateTime  @db.Date
+  description   String
+  newSalary     Decimal?  @db.Decimal(14, 2)
+  newEndDate    DateTime? @db.Date
+  newJobTitle   String?
+  createdBy     String?
+  createdAt     DateTime  @default(now())
+}
+
+model DisciplinaryRecord {
+  id         String   @id @default(uuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id])
+  date       DateTime @db.Date
+  type       String // WARNING, REPRIMAND, SUSPENSION, DISMISSAL
+  reason     String
+  sanction   String?
+  status     String   @default("OPEN") // OPEN, NOTIFIED, CLOSED
+  createdBy  String?
+  createdAt  DateTime @default(now())
+}
+
+model HrRequest {
+  id          String   @id @default(uuid())
+  employeeId  String
+  type        String // CERTIFICATE_EMPLOYMENT, SALARY_CERTIFICATE, ATTESTATION, OTHER
+  status      String   @default("REQUESTED") // REQUESTED, ISSUED, REJECTED
+  notes       String?
+  issuedAt    DateTime?
+  documentId  String?
+  createdBy   String?
+  createdAt   DateTime @default(now())
+}
+
+model Departure {
+  id                String    @id @default(uuid())
+  employeeId        String
+  employee          Employee  @relation(fields: [employeeId], references: [id])
+  reason            String // RESIGNATION, DISMISSAL, CDD_END, RETIREMENT, MUTUAL, DEATH, OTHER
+  noticeDate        DateTime? @db.Date
+  exitDate          DateTime  @db.Date
+  seniorityYears    Decimal?  @db.Decimal(6, 2)
+  indemnityAmount   Decimal   @default(0) @db.Decimal(14, 2)
+  leaveCompensation Decimal   @default(0) @db.Decimal(14, 2)
+  finalSettlement   Decimal   @default(0) @db.Decimal(14, 2)
+  calculationDetail Json?
+  status            String    @default("DRAFT") // DRAFT, VALIDATED, CLOSED
+  accessDeactivated Boolean   @default(false)
+  notes             String?
+  validatedBy       String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+// ───────────────────────────── Recruitment ─────────────────────────────
+
+model JobRequisition {
+  id           String        @id @default(uuid())
+  reference    String        @unique
+  title        String
+  positionId   String?
+  position     Position?     @relation(fields: [positionId], references: [id])
+  departmentId String?
+  headcount    Int           @default(1)
+  description  String?
+  status       String        @default("OPEN") // OPEN, ON_HOLD, FILLED, CLOSED
+  openedAt     DateTime      @default(now()) @db.Date
+  createdAt    DateTime      @default(now())
+  applications Application[]
+}
+
+model Candidate {
+  id              String        @id @default(uuid())
+  firstName       String
+  lastName        String
+  email           String?
+  phone           String?
+  birthDate       DateTime?     @db.Date
+  birthPlace      String?
+  nationality     String?
+  gender          String?
+  address         String?
+  occupation      String?
+  skills          String?
+  experienceYears Int           @default(0)
+  education       String?
+  source          String?
+  cvDocumentId    String?
+  status          String        @default("ACTIVE") // ACTIVE, HIRED, ARCHIVED
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  applications    Application[]
+
+  @@index([lastName, firstName])
+}
+
+model Application {
+  id            String          @id @default(uuid())
+  candidateId   String
+  candidate     Candidate       @relation(fields: [candidateId], references: [id])
+  requisitionId String?
+  requisition   JobRequisition? @relation(fields: [requisitionId], references: [id])
+  status        String          @default("RECEIVED") // RECEIVED, PRESELECTED, INTERVIEW, EVALUATED, SELECTED, APPROVED, REJECTED, PENDING, HIRED
+  ownerUserId   String?
+  score         Int?
+  notes         String?
+  decidedAt     DateTime?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+  interviews    Interview[]
+  history       ApplicationEvent[]
+}
+
+model ApplicationEvent {
+  id            String      @id @default(uuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id])
+  fromStatus    String?
+  toStatus      String
+  comment       String?
+  by            String?
+  at            DateTime    @default(now())
+}
+
+model Interview {
+  id             String      @id @default(uuid())
+  applicationId  String
+  application    Application @relation(fields: [applicationId], references: [id])
+  scheduledAt    DateTime
+  location       String?
+  interviewer    String?
+  invitationSent Boolean     @default(false)
+  notes          String?
+  score          Int?
+  recommendation String? // HIRE, CONSIDER, REJECT
+  createdAt      DateTime    @default(now())
+}
+
+model OnboardingTask {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  title      String
+  dueDate    DateTime? @db.Date
+  assignee   String?
+  done       Boolean   @default(false)
+  doneAt     DateTime?
+  createdAt  DateTime  @default(now())
+}
+
+// ───────────────────────────── Planning ─────────────────────────────
+
+model ShiftTemplate {
+  id           String               @id @default(uuid())
+  code         String               @unique
+  name         String
+  startTime    String // HH:MM
+  endTime      String // HH:MM (may be next day)
+  breakMinutes Int                  @default(0)
+  kind         String               @default("FIXED") // FIXED, VARIABLE, ROTATING, STAGGERED
+  isNight      Boolean              @default(false)
+  color        String               @default("#21866C")
+  active       Boolean              @default(true)
+  assignments  ScheduleAssignment[]
+}
+
+model RotationCycle {
+  id         String   @id @default(uuid())
+  code       String   @unique
+  name       String
+  // ordered list of shift template codes; "REST" = rest day
+  pattern    String[]
+  active     Boolean  @default(true)
+  createdAt  DateTime @default(now())
+}
+
+model Team {
+  id        String       @id @default(uuid())
+  code      String       @unique
+  name      String
+  siteId    String?
+  cycleId   String?
+  active    Boolean      @default(true)
+  members   TeamMember[]
+}
+
+model TeamMember {
+  teamId     String
+  employeeId String
+  team       Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  employee   Employee @relation(fields: [employeeId], references: [id])
+
+  @@id([teamId, employeeId])
+}
+
+model PublicHoliday {
+  id   String   @id @default(uuid())
+  date DateTime @unique @db.Date
+  name String
+}
+
+model WorkTimeRule {
+  id               String   @id @default(uuid())
+  code             String   @unique
+  name             String
+  maxDailyHours    Decimal  @db.Decimal(5, 2)
+  maxWeeklyHours   Decimal  @db.Decimal(5, 2)
+  minRestHours     Decimal  @db.Decimal(5, 2)
+  nightStart       String   @default("21:00")
+  nightEnd         String   @default("05:00")
+  effectiveFrom    DateTime @db.Date
+  active           Boolean  @default(true)
+}
+
+model StaffingRequirement {
+  id        String       @id @default(uuid())
+  postId    String
+  post      SecurityPost @relation(fields: [postId], references: [id])
+  validFrom DateTime     @db.Date
+  validTo   DateTime?    @db.Date
+  // ISO weekdays 1..7 the requirement applies to
+  weekdays  Int[]        @default([1, 2, 3, 4, 5, 6, 7])
+  startTime String
+  endTime   String
+  headcount Int
+  periodLabel String? // business period (e.g. Ramadan, high season)
+  active    Boolean      @default(true)
+  createdAt DateTime     @default(now())
+}
+
+// Theoretical shift. Never modified by absences/evacuations/replacements.
+model ScheduleAssignment {
+  id         String         @id @default(uuid())
+  employeeId String
+  employee   Employee       @relation(fields: [employeeId], references: [id])
+  postId     String?
+  post       SecurityPost?  @relation(fields: [postId], references: [id])
+  templateId String?
+  template   ShiftTemplate? @relation(fields: [templateId], references: [id])
+  date       DateTime       @db.Date
+  startAt    DateTime
+  endAt      DateTime
+  status     String         @default("PLANNED") // PLANNED, PUBLISHED, CANCELLED
+  version    Int            @default(1)
+  notes      String?
+  createdBy  String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  changes    ScheduleChange[]
+  events     AttendanceEvent[]
+  absences   Absence[]
+  replacements Replacement[]
+  overtime   Overtime[]
+
+  @@index([date, postId])
+  @@index([employeeId, date])
+}
+
+model ScheduleChange {
+  id           String             @id @default(uuid())
+  assignmentId String
+  assignment   ScheduleAssignment @relation(fields: [assignmentId], references: [id])
+  changeType   String // CREATE, UPDATE, CANCEL, PUBLISH, SWAP, COPY
+  oldValues    Json?
+  newValues    Json?
+  by           String?
+  at           DateTime           @default(now())
+}
+
+model ShiftSwap {
+  id               String   @id @default(uuid())
+  assignmentId     String
+  fromEmployeeId   String
+  toEmployeeId     String
+  reason           String?
+  status           String   @default("REQUESTED") // REQUESTED, APPROVED, REJECTED
+  decidedBy        String?
+  createdAt        DateTime @default(now())
+}
+
+// ───────────────────────────── Physical attendance control ─────────────────────────────
+
+// A controller's visit/observation on a post. Facts only.
+model ControlObservation {
+  id               String            @id @default(uuid())
+  controllerUserId String
+  postId           String?
+  post             SecurityPost?     @relation(fields: [postId], references: [id])
+  observedAt       DateTime
+  notes            String?
+  createdAt        DateTime          @default(now())
+  events           AttendanceEvent[]
+}
+
+// Multiple events per employee per day are allowed.
+model AttendanceEvent {
+  id            String              @id @default(uuid())
+  employeeId    String
+  employee      Employee            @relation(fields: [employeeId], references: [id])
+  assignmentId  String?
+  assignment    ScheduleAssignment? @relation(fields: [assignmentId], references: [id])
+  observationId String?
+  observation   ControlObservation? @relation(fields: [observationId], references: [id])
+  date          DateTime            @db.Date
+  type          String // ARRIVAL, DEPARTURE, LATE_ARRIVAL, ABSENCE_OBSERVED, EVACUATION, REPLACEMENT_PRESENCE
+  actualTime    DateTime?
+  endTime       DateTime?
+  source        String              @default("CONTROLLER") // CONTROLLER, DEVICE, HR
+  deviceRef     String?
+  replacementId String?
+  notes         String?
+  // HR correction keeps history: corrected events are superseded, never deleted
+  supersededById String?
+  status        String              @default("RECORDED") // RECORDED, QUALIFIED, REJECTED, SUPERSEDED
+  createdBy     String?
+  createdAt     DateTime            @default(now())
+
+  @@index([employeeId, date])
+  @@index([assignmentId])
+  @@index([date, type])
+}
+
+model AbsenceType {
+  id             String    @id @default(uuid())
+  code           String    @unique
+  name           String
+  justified      Boolean   @default(false)
+  paid           Boolean   @default(false)
+  payrollRubricCode String?
+  active         Boolean   @default(true)
+  absences       Absence[]
+}
+
+// An absence. Original absences are never erased by replacements.
+model Absence {
+  id                String              @id @default(uuid())
+  employeeId        String
+  employee          Employee            @relation(fields: [employeeId], references: [id])
+  date              DateTime            @db.Date
+  endDate           DateTime            @db.Date
+  hours             Decimal             @default(8) @db.Decimal(6, 2)
+  source            String // CONTROLLER, HR_MANUAL, LEAVE, DEVICE
+  assignmentId      String?
+  assignment        ScheduleAssignment? @relation(fields: [assignmentId], references: [id])
+  attendanceEventId String?             @unique
+  absenceTypeId     String?
+  absenceType       AbsenceType?        @relation(fields: [absenceTypeId], references: [id])
+  status            String              @default("OBSERVED") // OBSERVED, QUALIFIED, APPROVED, REJECTED
+  justified         Boolean?
+  paid              Boolean?
+  dedupKey          String              @unique
+  notes             String?
+  leaveRequestId    String?
+  transmittedAt     DateTime?
+  createdBy         String?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  replacements      Replacement[]
+
+  @@index([employeeId, date])
+  @@index([status])
+}
+
+// Replacement = a separate fact linked to the original absence; it never modifies it.
+model Replacement {
+  id                    String             @id @default(uuid())
+  absenceId             String?
+  absence               Absence?           @relation(fields: [absenceId], references: [id])
+  assignmentId          String
+  assignment            ScheduleAssignment @relation(fields: [assignmentId], references: [id])
+  replacementEmployeeId String
+  replacementEmployee   Employee           @relation("ReplacementEmployee", fields: [replacementEmployeeId], references: [id])
+  actualStart           DateTime?
+  actualEnd             DateTime?
+  status                String             @default("RECORDED") // RECORDED, VERIFIED, REJECTED
+  verifiedBy            String?
+  notes                 String?
+  createdBy             String?
+  createdAt             DateTime           @default(now())
+}
+
+// HR qualification decisions (full history; latest per target is current)
+model HrQualification {
+  id         String   @id @default(uuid())
+  targetType String // ABSENCE, EVACUATION, REPLACEMENT, OVERTIME, EVENT
+  targetId   String
+  decision   String // APPROVED, REJECTED, QUALIFIED
+  category   String?
+  justified  Boolean?
+  paid       Boolean?
+  comment    String?
+  by         String
+  at         DateTime @default(now())
+
+  @@index([targetType, targetId])
+}
+
+model Overtime {
+  id              String              @id @default(uuid())
+  employeeId      String
+  employee        Employee            @relation(fields: [employeeId], references: [id])
+  date            DateTime            @db.Date
+  assignmentId    String?
+  assignment      ScheduleAssignment? @relation(fields: [assignmentId], references: [id])
+  plannedMinutes  Int
+  actualMinutes   Int
+  excessMinutes   Int
+  dayMinutes      Int                 @default(0)
+  nightMinutes    Int                 @default(0)
+  restDayMinutes  Int                 @default(0)
+  holidayMinutes  Int                 @default(0)
+  fromReplacement Boolean             @default(false)
+  status          String              @default("CALCULATED") // CALCULATED, SUBMITTED, VALIDATED, REJECTED
+  treatment       String              @default("PAYABLE") // PAYABLE, RECOVERABLE
+  validatedMinutes Int?
+  dedupKey        String              @unique
+  transmittedAt   DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+}
+
+model ControlAnomaly {
+  id           String    @id @default(uuid())
+  key          String    @unique
+  type         String // NO_CONTROL, INCOMPLETE_CLOCKING, EVACUATION_NO_END, REPLACEMENT_INCOMPLETE, DOUBLE_ASSIGNMENT, TIME_INCONSISTENCY
+  date         DateTime  @db.Date
+  employeeId   String?
+  assignmentId String?
+  severity     String    @default("WARNING")
+  message      String
+  status       String    @default("OPEN") // OPEN, RESOLVED, IGNORED
+  resolvedBy   String?
+  resolvedAt   DateTime?
+  resolution   String?
+  createdAt    DateTime  @default(now())
+
+  @@index([date, status])
+}
+
+// ───────────────────────────── Leave ─────────────────────────────
+
+model LeaveType {
+  id                String         @id @default(uuid())
+  code              String         @unique
+  name              String
+  annualDays        Decimal        @default(0) @db.Decimal(6, 2)
+  accrualPerMonth   Decimal        @default(0) @db.Decimal(6, 2)
+  carryForwardMax   Decimal        @default(0) @db.Decimal(6, 2)
+  paid              Boolean        @default(true)
+  exceptional       Boolean        @default(false)
+  active            Boolean        @default(true)
+  balances          LeaveBalance[]
+  requests          LeaveRequest[]
+}
+
+model LeaveBalance {
+  id          String    @id @default(uuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id])
+  leaveTypeId String
+  leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id])
+  year        Int
+  entitled    Decimal   @default(0) @db.Decimal(6, 2)
+  carried     Decimal   @default(0) @db.Decimal(6, 2)
+  taken       Decimal   @default(0) @db.Decimal(6, 2)
+
+  @@unique([employeeId, leaveTypeId, year])
+}
+
+model LeaveRequest {
+  id          String    @id @default(uuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id])
+  leaveTypeId String
+  leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id])
+  startDate   DateTime  @db.Date
+  endDate     DateTime  @db.Date
+  days        Decimal   @db.Decimal(6, 2)
+  reason      String?
+  status      String    @default("REQUESTED") // REQUESTED, APPROVED, REJECTED, CANCELLED
+  decidedBy   String?
+  decidedAt   DateTime?
+  createdBy   String?
+  createdAt   DateTime  @default(now())
+}
+
+// ───────────────────────────── Training / skills / career ─────────────────────────────
+
+model TrainingProvider {
+  id       String            @id @default(uuid())
+  name     String
+  contact  String?
+  email    String?
+  phone    String?
+  active   Boolean           @default(true)
+  sessions TrainingSession[]
+}
+
+model TrainingNeed {
+  id         String   @id @default(uuid())
+  employeeId String?
+  employee   Employee? @relation(fields: [employeeId], references: [id])
+  topic      String
+  priority   String   @default("MEDIUM")
+  status     String   @default("REQUESTED") // REQUESTED, APPROVED, PLANNED, REJECTED, DONE
+  planYear   Int?
+  notes      String?
+  createdAt  DateTime @default(now())
+}
+
+model TrainingSession {
+  id         String               @id @default(uuid())
+  title      String
+  providerId String?
+  provider   TrainingProvider?    @relation(fields: [providerId], references: [id])
+  startDate  DateTime             @db.Date
+  endDate    DateTime             @db.Date
+  location   String?
+  capacity   Int                  @default(20)
+  cost       Decimal?             @db.Decimal(14, 2)
+  status     String               @default("PLANNED") // PLANNED, ONGOING, COMPLETED, CANCELLED
+  certificationName String?
+  validityMonths    Int?
+  attendance TrainingAttendance[]
+}
+
+model TrainingAttendance {
+  id         String          @id @default(uuid())
+  sessionId  String
+  session    TrainingSession @relation(fields: [sessionId], references: [id])
+  employeeId String
+  employee   Employee        @relation(fields: [employeeId], references: [id])
+  attended   Boolean         @default(false)
+  result     String?
+
+  @@unique([sessionId, employeeId])
+}
+
+model Certification {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  name       String
+  issuer     String?
+  number     String?
+  issuedAt   DateTime  @db.Date
+  expiresAt  DateTime? @db.Date
+  createdAt  DateTime  @default(now())
+}
+
+model Competency {
+  id        String               @id @default(uuid())
+  code      String               @unique
+  name      String
+  category  String?
+  employees EmployeeCompetency[]
+}
+
+model EmployeeCompetency {
+  id           String     @id @default(uuid())
+  employeeId   String
+  employee     Employee   @relation(fields: [employeeId], references: [id])
+  competencyId String
+  competency   Competency @relation(fields: [competencyId], references: [id])
+  level        Int        @default(1)
+  assessedAt   DateTime   @default(now()) @db.Date
+
+  @@unique([employeeId, competencyId])
+}
+
+model PerformanceReview {
+  id         String   @id @default(uuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id])
+  year       Int
+  rating     Int
+  objectives String?
+  comments   String?
+  reviewer   String?
+  status     String   @default("DRAFT") // DRAFT, COMPLETED
+  createdAt  DateTime @default(now())
+
+  @@unique([employeeId, year])
+}
+
+// ───────────────────────────── Payroll ─────────────────────────────
+
+// Effective-dated, versioned legal / business parameters (never hardcoded).
+model PayrollParameter {
+  id            String    @id @default(uuid())
+  code          String
+  label         String
+  value         Decimal   @db.Decimal(18, 6)
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  validated     Boolean   @default(false)
+  validatedBy   String?
+  notes         String?
+  createdAt     DateTime  @default(now())
+
+  @@unique([code, effectiveFrom])
+}
+
+model TaxBracket {
+  id            String   @id @default(uuid())
+  scheme        String   @default("ITS")
+  effectiveFrom DateTime @db.Date
+  lowerBound    Decimal  @db.Decimal(14, 2)
+  upperBound    Decimal? @db.Decimal(14, 2)
+  rate          Decimal  @default(0) @db.Decimal(8, 4)
+  // Fixed tax amount of the slab (DJF). SLAB_AMOUNT method: tax = fixedAmount + rate x (base - lowerBound)
+  fixedAmount   Decimal  @default(0) @db.Decimal(14, 2)
+  validated     Boolean  @default(false)
+}
+
+model PayrollRubric {
+  id             String   @id @default(uuid())
+  code           String   @unique
+  label          String
+  kind           String // EARNING, DEDUCTION, EMPLOYEE_CONTRIBUTION, EMPLOYER_CONTRIBUTION, TAX, INFO
+  nature         String   @default("VARIABLE") // FIXED, VARIABLE, CALCULATED
+  // QUANTITY_X_RATE uses quantity * hourly rate * multiplier ; AMOUNT uses amount ; PERCENT_OF_BASE uses parameter
+  calcMethod     String   @default("AMOUNT")
+  multiplier     Decimal? @db.Decimal(8, 4)
+  parameterCode  String?
+  taxable        Boolean  @default(true)
+  socialSubject  Boolean  @default(true)
+  sign           Int      @default(1)
+  displayOrder   Int      @default(100)
+  accountingCode String?
+  source         String   @default("ANY") // ANY, IMPORT, HR, SYSTEM
+  requiresApproval Boolean @default(true)
+  showOnPayslip  Boolean  @default(true)
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model EmployeeFixedElement {
+  id         String    @id @default(uuid())
+  employeeId String
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  rubricCode String
+  amount     Decimal   @db.Decimal(14, 2)
+  startDate  DateTime  @db.Date
+  endDate    DateTime? @db.Date
+  createdAt  DateTime  @default(now())
+}
+
+model PayrollPeriod {
+  id         String               @id @default(uuid())
+  code       String               @unique // YYYY-MM
+  companyId  String?
+  startDate  DateTime             @db.Date
+  endDate    DateTime             @db.Date
+  status     String               @default("OPEN") // OPEN, CALCULATED, APPROVED, CLOSED, REOPENED
+  closedAt   DateTime?
+  closedBy   String?
+  createdAt  DateTime             @default(now())
+  variables  PayrollVariable[]
+  runs       PayrollRun[]
+  payslips   Payslip[]
+  anomalies  PayrollAnomaly[]
+  events     PayrollPeriodEvent[]
+  transfers  BankTransferBatch[]
+  declarations StatutoryDeclaration[]
+}
+
+model PayrollPeriodEvent {
+  id       String        @id @default(uuid())
+  periodId String
+  period   PayrollPeriod @relation(fields: [periodId], references: [id])
+  action   String // CALCULATE, APPROVE_STEP, APPROVE, CLOSE, REOPEN_REQUEST, REOPEN
+  step     String?
+  reason   String?
+  by       String
+  at       DateTime      @default(now())
+}
+
+model PayrollVariable {
+  id             String        @id @default(uuid())
+  periodId       String
+  period         PayrollPeriod @relation(fields: [periodId], references: [id])
+  employeeId     String
+  employee       Employee      @relation(fields: [employeeId], references: [id])
+  rubricCode     String
+  quantity       Decimal?      @db.Decimal(12, 2)
+  amount         Decimal?      @db.Decimal(14, 2)
+  source         String // IMPORT, OVERTIME, ABSENCE, MANUAL, LEAVE, ADJUSTMENT, ARREAR
+  sourceRef      String?
+  forPeriodCode  String? // arrears / regularisation targeting a prior period
+  status         String        @default("PENDING") // PENDING, APPROVED, REJECTED
+  idempotencyKey String        @unique
+  importJobId    String?
+  approvedBy     String?
+  approvedAt     DateTime?
+  createdBy      String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([periodId, employeeId])
+}
+
+model PayrollRun {
+  id         String        @id @default(uuid())
+  periodId   String
+  period     PayrollPeriod @relation(fields: [periodId], references: [id])
+  status     String        @default("QUEUED") // QUEUED, RUNNING, DONE, FAILED
+  jobId      String?
+  stats      Json?
+  error      String?
+  startedBy  String?
+  startedAt  DateTime      @default(now())
+  finishedAt DateTime?
+}
+
+model Payslip {
+  id              String        @id @default(uuid())
+  periodId        String
+  period          PayrollPeriod @relation(fields: [periodId], references: [id])
+  employeeId      String
+  employee        Employee      @relation(fields: [employeeId], references: [id])
+  contractId      String
+  contract        Contract      @relation(fields: [contractId], references: [id])
+  workedDays      Decimal       @db.Decimal(6, 2)
+  baseSalary      Decimal       @db.Decimal(14, 2)
+  gross           Decimal       @db.Decimal(14, 2)
+  socialBase      Decimal       @db.Decimal(14, 2)
+  taxableBase     Decimal       @db.Decimal(14, 2)
+  employeeContrib Decimal       @db.Decimal(14, 2)
+  employerContrib Decimal       @db.Decimal(14, 2)
+  incomeTax       Decimal       @db.Decimal(14, 2)
+  otherDeductions Decimal       @db.Decimal(14, 2)
+  net             Decimal       @db.Decimal(14, 2)
+  status          String        @default("DRAFT") // DRAFT, FINAL
+  calculatedAt    DateTime      @default(now())
+  lines           PayslipLine[]
+
+  @@unique([periodId, employeeId])
+}
+
+model PayslipLine {
+  id         String   @id @default(uuid())
+  payslipId  String
+  payslip    Payslip  @relation(fields: [payslipId], references: [id], onDelete: Cascade)
+  rubricCode String
+  label      String
+  kind       String
+  base       Decimal? @db.Decimal(14, 2)
+  rate       Decimal? @db.Decimal(10, 4)
+  quantity   Decimal? @db.Decimal(12, 2)
+  amount     Decimal  @db.Decimal(14, 2)
+  employerAmount Decimal? @db.Decimal(14, 2)
+  source     String?
+  sourceRef  String?
+  order      Int      @default(100)
+}
+
+model PayrollAnomaly {
+  id         String        @id @default(uuid())
+  key        String        @unique
+  periodId   String
+  period     PayrollPeriod @relation(fields: [periodId], references: [id])
+  employeeId String?
+  type       String // NO_VALID_CONTRACT, SALARY_VARIATION, DUPLICATE_PAYSLIP, TERMINATED_INCLUDED, ACTIVE_MISSING, UNUSUAL_ITEM, NEGATIVE_AMOUNT, HEADCOUNT_MISMATCH
+  severity   String        @default("WARNING") // INFO, WARNING, CRITICAL
+  message    String
+  details    Json?
+  assignee   String?
+  status     String        @default("OPEN") // OPEN, IN_PROGRESS, RESOLVED, ACCEPTED
+  resolution String?
+  resolvedBy String?
+  resolvedAt DateTime?
+  createdAt  DateTime      @default(now())
+}
+
+model BankTransferBatch {
+  id          String        @id @default(uuid())
+  periodId    String
+  period      PayrollPeriod @relation(fields: [periodId], references: [id])
+  reference   String        @unique
+  format      String        @default("CSV_GENERIC")
+  count       Int
+  totalAmount Decimal       @db.Decimal(16, 2)
+  content     String
+  status      String        @default("GENERATED") // GENERATED, SENT, CONFIRMED
+  createdBy   String?
+  createdAt   DateTime      @default(now())
+}
+
+model StatutoryDeclaration {
+  id          String        @id @default(uuid())
+  periodId    String
+  period      PayrollPeriod @relation(fields: [periodId], references: [id])
+  type        String // CNSS, ITS
+  totalBase   Decimal       @db.Decimal(16, 2)
+  totalAmount Decimal       @db.Decimal(16, 2)
+  employeeCount Int
+  content     Json
+  status      String        @default("GENERATED") // GENERATED, SUBMITTED
+  createdBy   String?
+  createdAt   DateTime      @default(now())
+
+  @@unique([periodId, type])
+}
+
+// ───────────────────────────── Imports / reports ─────────────────────────────
+
+model ImportJob {
+  id          String      @id @default(uuid())
+  type        String // EMPLOYEES, PAYROLL_VARIABLES
+  fileName    String
+  fileHash    String
+  periodId    String?
+  mapping     Json?
+  headers     String[]
+  status      String      @default("UPLOADED") // UPLOADED, VALIDATED, QUEUED, APPLYING, APPLIED, FAILED
+  totalRows   Int         @default(0)
+  acceptedRows Int        @default(0)
+  rejectedRows Int        @default(0)
+  appliedRows Int         @default(0)
+  error       String?
+  createdBy   String?
+  createdAt   DateTime    @default(now())
+  finishedAt  DateTime?
+  rows        ImportRow[]
+
+  @@index([type, fileHash])
+}
+
+model ImportRow {
+  id        String    @id @default(uuid())
+  jobId     String
+  job       ImportJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  rowNumber Int
+  data      Json
+  status    String    @default("PENDING") // PENDING, ACCEPTED, REJECTED, APPLIED
+  errors    String[]  @default([])
+  appliedAt DateTime?
+
+  @@unique([jobId, rowNumber])
+}
+
+model SavedReport {
+  id         String   @id @default(uuid())
+  name       String
+  definition Json
+  ownerId    String
+  shared     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+// ───────────────────────────── Product extensions (GPS / patrols / incidents) ─────────────────────────────
+
+model GpsPing {
+  id         String   @id @default(uuid())
+  employeeId String
+  employee   Employee @relation(fields: [employeeId], references: [id])
+  latitude   Decimal  @db.Decimal(9, 6)
+  longitude  Decimal  @db.Decimal(9, 6)
+  accuracyM  Int?
+  at         DateTime
+  shiftAssignmentId String?
+  consentRef String
+
+  @@index([employeeId, at])
+}
+
+model Patrol {
+  id          String        @id @default(uuid())
+  siteId      String
+  site        ClientSite    @relation(fields: [siteId], references: [id])
+  code        String        @unique
+  name        String
+  checkpoints String[]
+  frequencyMinutes Int      @default(120)
+  active      Boolean       @default(true)
+  rounds      PatrolRound[]
+}
+
+model PatrolRound {
+  id          String    @id @default(uuid())
+  patrolId    String
+  patrol      Patrol    @relation(fields: [patrolId], references: [id])
+  employeeId  String
+  startedAt   DateTime
+  completedAt DateTime?
+  checkpointsDone String[] @default([])
+  status      String    @default("IN_PROGRESS") // IN_PROGRESS, COMPLETED, MISSED
+  notes       String?
+}
+
+model Incident {
+  id          String     @id @default(uuid())
+  reference   String     @unique
+  siteId      String
+  site        ClientSite @relation(fields: [siteId], references: [id])
+  postId      String?
+  occurredAt  DateTime
+  category    String // INTRUSION, THEFT, FIRE, MEDICAL, DAMAGE, OTHER
+  severity    String     @default("LOW") // LOW, MEDIUM, HIGH, CRITICAL
+  description String
+  actionsTaken String?
+  status      String     @default("OPEN") // OPEN, INVESTIGATING, CLOSED
+  reportedBy  String?
+  createdAt   DateTime   @default(now())
+}

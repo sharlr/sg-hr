@@ -1,0 +1,1 @@
+{ "name": "Super Gestion - HR", "short_name": "SG-HR", "start_url": "/dashboard", "display": "standalone", "background_color": "#EAF0F5", "theme_color": "#142B4A", "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }] }

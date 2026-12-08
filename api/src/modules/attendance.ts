@@ -1,0 +1,330 @@
+import { Body, Controller, Get, Injectable, Param, Post, Query } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { z } from 'zod';
+import { AttendanceEvent, Prisma, ScheduleAssignment } from '../../generated/tenant';
+import { C, Ctx, Perm } from '../common/context';
+import { parse, zDate } from '../common/validation';
+import { DomainError, notFound } from '../common/errors';
+import { AuditService } from '../common/audit.service';
+import { addDays, d, localDate, localToUtc, minutesBetween, utcToLocalHm, ymd } from '../common/dates';
+import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
+import { getSetting } from './shared';
+import type { TenantDb } from '../tenancy/tenant-clients.service';
+
+const hm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const EVENT_TYPES = ['ARRIVAL', 'DEPARTURE', 'LATE_ARRIVAL', 'ABSENCE_OBSERVED', 'EVACUATION'] as const;
+const RecordEvent = z.object({
+  employeeId: z.string().uuid(), assignmentId: z.string().uuid().nullable().optional(), observationId: z.string().uuid().nullable().optional(),
+  date: zDate, type: z.enum(EVENT_TYPES), time: hm.optional(), endTime: hm.optional(), notes: z.string().max(1000).optional(),
+});
+const Observation = z.object({ postId: z.string().uuid().nullable().optional(), observedAt: z.string().optional(), notes: z.string().max(2000).optional() });
+const ReplacementDto = z.object({ assignmentId: z.string().uuid(), replacementEmployeeId: z.string().uuid(), start: hm.optional(), end: hm.optional(), notes: z.string().max(1000).optional() });
+const Range = z.object({ from: zDate, to: zDate });
+
+/** Resolve a local HH:MM to an instant, attaching it to the right calendar day for night shifts. */
+function resolveTime(date: string, hhmm: string, a?: ScheduleAssignment | null): Date {
+  let t = localToUtc(date, hhmm);
+  if (a && t.getTime() < a.startAt.getTime() - 6 * 3600000) t = localToUtc(ymd(addDays(d(date), 1)), hhmm);
+  return t;
+}
+
+export interface Comparison {
+  plannedMinutes: number; arrival?: Date; departure?: Date; lateMinutes: number; earlyMinutes: number;
+  absent: boolean; evacuated: boolean; evacuationEnd?: Date; workedMinutes: number; deviationMinutes: number; replaced: boolean;
+}
+
+/** Plan vs actual for one theoretical shift. The shift itself is never modified. */
+export function compare(a: ScheduleAssignment, events: AttendanceEvent[], replaced: boolean, toleranceMin = 5): Comparison {
+  const live = events.filter((e) => e.status !== 'SUPERSEDED' && e.status !== 'REJECTED');
+  const plannedMinutes = minutesBetween(a.startAt, a.endAt);
+  const arrivals = live.filter((e) => (e.type === 'ARRIVAL' || e.type === 'LATE_ARRIVAL') && e.actualTime).map((e) => e.actualTime!);
+  const departures = live.filter((e) => e.type === 'DEPARTURE' && e.actualTime).map((e) => e.actualTime!);
+  const evac = live.find((e) => e.type === 'EVACUATION');
+  const absent = live.some((e) => e.type === 'ABSENCE_OBSERVED');
+  const arrival = arrivals.length ? new Date(Math.min(...arrivals.map((x) => x.getTime()))) : undefined;
+  let departure = departures.length ? new Date(Math.max(...departures.map((x) => x.getTime()))) : undefined;
+  if (evac?.endTime && (!departure || evac.endTime < departure)) departure = evac.endTime;
+  const late = arrival ? minutesBetween(a.startAt, arrival) : 0;
+  const early = departure ? minutesBetween(departure, a.endAt) : 0;
+  const worked = arrival && departure ? minutesBetween(arrival, departure) : 0;
+  return {
+    plannedMinutes, arrival, departure, absent, evacuated: !!evac, evacuationEnd: evac?.endTime ?? undefined, replaced,
+    lateMinutes: late > toleranceMin ? late : 0, earlyMinutes: early > toleranceMin ? early : 0,
+    workedMinutes: worked, deviationMinutes: worked - (absent ? 0 : plannedMinutes),
+  };
+}
+
+function overlapMinutes(a1: Date, a2: Date, b1: Date, b2: Date) {
+  const s = Math.max(a1.getTime(), b1.getTime()), e = Math.min(a2.getTime(), b2.getTime());
+  return e > s ? Math.round((e - s) / 60000) : 0;
+}
+
+/** Minutes of [s,e] falling inside the night window (local time), e.g. 21:00–05:00. */
+export function nightMinutes(s: Date, e: Date, nightStart = '21:00', nightEnd = '05:00') {
+  let total = 0;
+  for (let day = d(localDate(new Date(s.getTime() - 86400000))); day <= d(localDate(e)); day = addDays(day, 1)) {
+    const ns = localToUtc(day, nightStart);
+    let ne = localToUtc(day, nightEnd);
+    if (ne <= ns) ne = localToUtc(addDays(day, 1), nightEnd);
+    total += overlapMinutes(s, e, ns, ne);
+  }
+  return total;
+}
+
+/** Pluggable time-clock / biometric adapter boundary. Real devices must be confirmed before being declared supported. */
+export interface ClockRecord { badge: string; at: string; direction: 'IN' | 'OUT' }
+export interface ClockProvider { name: string; parse(payload: unknown): ClockRecord[] }
+export const SimulatedClockProvider: ClockProvider = {
+  name: 'SIMULATED',
+  parse(payload: unknown) {
+    return parse(z.object({ records: z.array(z.object({ badge: z.string(), at: z.string(), direction: z.enum(['IN', 'OUT']) })) }), payload).records;
+  },
+};
+
+@Injectable()
+export class AttendanceService {
+  constructor(private audit: AuditService) {}
+
+  async day(ctx: Ctx, date: string, siteId?: string, postId?: string) {
+    const tolerance = await getSetting(ctx.db, 'attendance.lateToleranceMinutes', 5);
+    const assigns = await ctx.db.scheduleAssignment.findMany({
+      where: { date: d(date), status: { not: 'CANCELLED' }, employee: employeeScope(ctx.user), ...(postId ? { postId } : {}), ...(siteId ? { post: { siteId } } : {}) },
+      include: {
+        employee: { select: { id: true, matricule: true, lastName: true, firstName: true } }, post: { select: { id: true, code: true, name: true, site: { select: { id: true, code: true, name: true } } } },
+        events: { orderBy: { createdAt: 'asc' } }, absences: true, replacements: { include: { replacementEmployee: { select: { id: true, matricule: true, lastName: true, firstName: true } } } },
+      },
+      orderBy: [{ postId: 'asc' }, { startAt: 'asc' }],
+    });
+    const rows = assigns.map((a) => {
+      const cmp = compare(a, a.events, a.replacements.length > 0, tolerance);
+      return {
+        ...a, startLocal: utcToLocalHm(a.startAt), endLocal: utcToLocalHm(a.endAt),
+        comparison: { ...cmp, arrival: cmp.arrival && utcToLocalHm(cmp.arrival), departure: cmp.departure && utcToLocalHm(cmp.departure), evacuationEnd: cmp.evacuationEnd && utcToLocalHm(cmp.evacuationEnd) },
+        events: a.events.map((e) => ({ ...e, timeLocal: e.actualTime && utcToLocalHm(e.actualTime), endLocal: e.endTime && utcToLocalHm(e.endTime) })),
+        replacements: a.replacements.map((r) => ({ ...r, startLocal: r.actualStart && utcToLocalHm(r.actualStart), endLocal: r.actualEnd && utcToLocalHm(r.actualEnd) })),
+      };
+    });
+    const unplanned = await ctx.db.attendanceEvent.findMany({ where: { date: d(date), assignmentId: null, employee: employeeScope(ctx.user) }, include: { employee: { select: { matricule: true, lastName: true, firstName: true } } } });
+    const kpi = {
+      planned: rows.length, controlled: rows.filter((r) => r.events.length > 0).length, present: rows.filter((r) => r.comparison.arrival).length,
+      late: rows.filter((r) => r.comparison.lateMinutes > 0).length, absent: rows.filter((r) => r.comparison.absent).length, evacuated: rows.filter((r) => r.comparison.evacuated).length,
+      replaced: rows.filter((r) => r.replacements.length).length, notControlled: rows.filter((r) => !r.events.length).length,
+    };
+    return serialize({ date, kpi, rows, unplanned: unplanned.map((e) => ({ ...e, timeLocal: e.actualTime && utcToLocalHm(e.actualTime) })) }, DATE_ONLY);
+  }
+
+  async observation(ctx: Ctx, body: unknown) {
+    const dto = parse(Observation, body);
+    const o = await ctx.db.controlObservation.create({ data: { controllerUserId: ctx.user.id, postId: dto.postId ?? null, observedAt: dto.observedAt ? new Date(dto.observedAt) : new Date(), notes: dto.notes } });
+    await this.audit.log(ctx, 'CREATE', 'controlObservation', o.id, null, dto);
+    return o;
+  }
+
+  /** Controller records a FACT. An observed absence creates an Absence row (status OBSERVED) — the shift is untouched. */
+  async record(ctx: Ctx, body: unknown, source = 'CONTROLLER') {
+    const dto = parse(RecordEvent, body);
+    const emp = await ctx.db.employee.findFirst({ where: { id: dto.employeeId, ...employeeScope(ctx.user) } });
+    if (!emp) throw notFound('Employee');
+    let a: ScheduleAssignment | null = null;
+    if (dto.assignmentId) {
+      a = await ctx.db.scheduleAssignment.findUnique({ where: { id: dto.assignmentId } });
+      if (!a || a.employeeId !== dto.employeeId) throw new DomainError('INVALID_REFERENCE', 'Shift does not belong to this employee', 400);
+    }
+    if (['ARRIVAL', 'DEPARTURE', 'LATE_ARRIVAL'].includes(dto.type) && !dto.time) throw new DomainError('TIME_REQUIRED', 'Actual time is required for this event', 400);
+    const actualTime = dto.time ? resolveTime(dto.date, dto.time, a) : dto.type === 'EVACUATION' ? new Date() : null;
+    const endTime = dto.endTime ? resolveTime(dto.date, dto.endTime, a) : null;
+    const ev = await ctx.db.$transaction(async (tx) => {
+      const e = await tx.attendanceEvent.create({ data: { employeeId: dto.employeeId, assignmentId: dto.assignmentId ?? null, observationId: dto.observationId ?? null, date: d(dto.date), type: dto.type, actualTime, endTime, notes: dto.notes, source, createdBy: ctx.user.name } });
+      if (dto.type === 'ABSENCE_OBSERVED') {
+        const key = `${dto.employeeId}|${dto.date}|${dto.assignmentId ?? 'DAY'}`;
+        const existing = await tx.absence.findUnique({ where: { dedupKey: key } });
+        if (existing) throw new DomainError('DUPLICATE_ABSENCE', 'An absence is already recorded for this employee and shift/day', 409, { absenceId: existing.id });
+        await tx.absence.create({ data: { employeeId: dto.employeeId, date: d(dto.date), endDate: d(dto.date), hours: a ? minutesBetween(a.startAt, a.endAt) / 60 : 8, source, assignmentId: dto.assignmentId ?? null, attendanceEventId: e.id, status: 'OBSERVED', dedupKey: key, notes: dto.notes, createdBy: ctx.user.name } });
+      }
+      return e;
+    });
+    await this.audit.log(ctx, 'RECORD_EVENT', 'attendanceEvent', ev.id, null, dto);
+    return serialize(ev, DATE_ONLY);
+  }
+
+  /** Replacement = separate linked facts: original absence is kept (created if missing), replacement presence is a new event. */
+  async replace(ctx: Ctx, body: unknown) {
+    const dto = parse(ReplacementDto, body);
+    const a = await ctx.db.scheduleAssignment.findUnique({ where: { id: dto.assignmentId } });
+    if (!a || a.status === 'CANCELLED') throw notFound('Shift');
+    if (a.employeeId === dto.replacementEmployeeId) throw new DomainError('VALIDATION_FAILED', 'Replacement must be a different employee', 400);
+    const date = ymd(a.date);
+    const start = dto.start ? resolveTime(date, dto.start, a) : null;
+    const end = dto.end ? resolveTime(date, dto.end, a) : null;
+    const result = await ctx.db.$transaction(async (tx) => {
+      const key = `${a.employeeId}|${date}|${a.id}`;
+      let absence = await tx.absence.findUnique({ where: { dedupKey: key } });
+      if (!absence) {
+        const ev = await tx.attendanceEvent.create({ data: { employeeId: a.employeeId, assignmentId: a.id, date: a.date, type: 'ABSENCE_OBSERVED', source: 'CONTROLLER', notes: 'Absence constatée lors du remplacement', createdBy: ctx.user.name } });
+        absence = await tx.absence.create({ data: { employeeId: a.employeeId, date: a.date, endDate: a.date, hours: minutesBetween(a.startAt, a.endAt) / 60, source: 'CONTROLLER', assignmentId: a.id, attendanceEventId: ev.id, status: 'OBSERVED', dedupKey: key, createdBy: ctx.user.name } });
+      }
+      const rep = await tx.replacement.create({ data: { absenceId: absence.id, assignmentId: a.id, replacementEmployeeId: dto.replacementEmployeeId, actualStart: start, actualEnd: end, notes: dto.notes, createdBy: ctx.user.name } });
+      const presence = await tx.attendanceEvent.create({ data: { employeeId: dto.replacementEmployeeId, assignmentId: null, date: a.date, type: 'REPLACEMENT_PRESENCE', actualTime: start, endTime: end, source: 'CONTROLLER', replacementId: rep.id, notes: `Remplacement poste ${a.postId ?? ''}`, createdBy: ctx.user.name } });
+      return { replacement: rep, absenceId: absence.id, presenceEventId: presence.id };
+    });
+    await this.audit.log(ctx, 'RECORD_REPLACEMENT', 'replacement', result.replacement.id, null, dto);
+    return serialize(result, DATE_ONLY);
+  }
+
+  async completeReplacement(ctx: Ctx, id: string, body: unknown) {
+    const dto = parse(z.object({ start: hm.optional(), end: hm.optional() }), body);
+    const r = await ctx.db.replacement.findUnique({ where: { id }, include: { assignment: true } });
+    if (!r) throw notFound('Replacement');
+    const date = ymd(r.assignment.date);
+    const data = { actualStart: dto.start ? resolveTime(date, dto.start, r.assignment) : r.actualStart, actualEnd: dto.end ? resolveTime(date, dto.end, r.assignment) : r.actualEnd };
+    await ctx.db.replacement.update({ where: { id }, data });
+    await ctx.db.attendanceEvent.updateMany({ where: { replacementId: id, type: 'REPLACEMENT_PRESENCE' }, data: { actualTime: data.actualStart, endTime: data.actualEnd } });
+    await this.audit.log(ctx, 'UPDATE', 'replacement', id, { actualStart: r.actualStart, actualEnd: r.actualEnd }, data);
+    return { ok: true };
+  }
+
+  async deviceImport(ctx: Ctx, providerName: string, payload: unknown) {
+    const provider = [SimulatedClockProvider].find((p) => p.name === providerName.toUpperCase());
+    if (!provider) throw new DomainError('UNSUPPORTED_DEVICE', `Provider ${providerName} not configured. Real devices require manufacturer/model/SDK confirmation.`, 400);
+    const recs = provider.parse(payload);
+    let created = 0;
+    const rejected: { badge: string; reason: string }[] = [];
+    for (const r of recs) {
+      const at = new Date(r.at);
+      const emp = await ctx.db.employee.findUnique({ where: { matricule: r.badge } });
+      if (!emp) { rejected.push({ badge: r.badge, reason: 'UNKNOWN_BADGE' }); continue; }
+      const deviceRef = `${provider.name}:${r.badge}:${at.toISOString()}:${r.direction}`;
+      if (await ctx.db.attendanceEvent.findFirst({ where: { deviceRef } })) { rejected.push({ badge: r.badge, reason: 'DUPLICATE' }); continue; }
+      const a = await ctx.db.scheduleAssignment.findFirst({ where: { employeeId: emp.id, status: { not: 'CANCELLED' }, startAt: { lte: new Date(at.getTime() + 4 * 3600000) }, endAt: { gte: new Date(at.getTime() - 4 * 3600000) } } });
+      await ctx.db.attendanceEvent.create({ data: { employeeId: emp.id, assignmentId: a?.id ?? null, date: a?.date ?? d(localDate(at)), type: r.direction === 'IN' ? 'ARRIVAL' : 'DEPARTURE', actualTime: at, source: 'DEVICE', deviceRef, createdBy: `device:${provider.name}` } });
+      created++;
+    }
+    await this.audit.log(ctx, 'DEVICE_IMPORT', 'attendanceEvent', null, null, { provider: provider.name, created, rejected: rejected.length });
+    return { created, rejected };
+  }
+
+  // ── Anomaly detection ──
+  async detect(ctx: Ctx, body: unknown) {
+    const { from, to } = parse(Range, body);
+    const now = new Date();
+    const assigns = await ctx.db.scheduleAssignment.findMany({
+      where: { date: { gte: d(from), lte: d(to) }, status: { not: 'CANCELLED' }, startAt: { lt: now } },
+      include: { events: true, absences: true, replacements: true, employee: { select: { matricule: true, lastName: true } } },
+    });
+    const found: Prisma.ControlAnomalyCreateManyInput[] = [];
+    const add = (type: string, date: Date, msg: string, employeeId?: string, assignmentId?: string, severity = 'WARNING', extra = '') =>
+      found.push({ key: `${type}|${assignmentId ?? employeeId ?? ''}|${ymd(date)}${extra}`, type, date, employeeId, assignmentId, severity, message: msg });
+    const staleDays = await getSetting(ctx.db, 'attendance.qualificationDelayDays', 3);
+    for (const a of assigns) {
+      const live = a.events.filter((e) => e.status !== 'SUPERSEDED' && e.status !== 'REJECTED');
+      const who = `${a.employee.matricule} ${a.employee.lastName}`;
+      if (!live.length && !a.absences.length) { add('NO_CONTROL', a.date, `${who}: planned shift without any control record`, a.employeeId, a.id); continue; }
+      const hasArr = live.some((e) => e.type === 'ARRIVAL' || e.type === 'LATE_ARRIVAL');
+      const hasDep = live.some((e) => e.type === 'DEPARTURE' || (e.type === 'EVACUATION' && e.endTime));
+      const absent = live.some((e) => e.type === 'ABSENCE_OBSERVED');
+      if (hasArr && !hasDep && a.endAt < now) add('INCOMPLETE_CLOCKING', a.date, `${who}: arrival recorded without departure`, a.employeeId, a.id);
+      if (!hasArr && hasDep) add('INCOMPLETE_CLOCKING', a.date, `${who}: departure recorded without arrival`, a.employeeId, a.id);
+      if (absent && hasArr) add('TIME_INCONSISTENCY', a.date, `${who}: absence and arrival both recorded on the same shift`, a.employeeId, a.id, 'CRITICAL');
+      const cmp = compare(a, a.events, a.replacements.length > 0);
+      if (cmp.arrival && cmp.departure && cmp.departure < cmp.arrival) add('TIME_INCONSISTENCY', a.date, `${who}: departure before arrival`, a.employeeId, a.id, 'CRITICAL', '|order');
+      const lateBefore = live.find((e) => e.type === 'LATE_ARRIVAL' && e.actualTime && e.actualTime <= a.startAt);
+      if (lateBefore) add('TIME_INCONSISTENCY', a.date, `${who}: late arrival declared with a time before shift start`, a.employeeId, a.id, 'WARNING', '|late');
+      for (const ev of live.filter((e) => e.type === 'EVACUATION' && !e.endTime)) add('EVACUATION_NO_END', a.date, `${who}: evacuation without end time`, a.employeeId, a.id, 'WARNING', `|${ev.id}`);
+      for (const r of a.replacements) if (!r.actualStart || !r.actualEnd) add('REPLACEMENT_INCOMPLETE', a.date, `${who}: replacement without actual presence times`, r.replacementEmployeeId, a.id, 'WARNING', `|${r.id}`);
+    }
+    // replacement presence conflicting with the replacement's own shift → double assignment / time conflict
+    const presences = await ctx.db.attendanceEvent.findMany({ where: { type: 'REPLACEMENT_PRESENCE', date: { gte: d(from), lte: d(to) }, actualTime: { not: null }, endTime: { not: null } } });
+    for (const p of presences) {
+      const own = await ctx.db.scheduleAssignment.findFirst({ where: { employeeId: p.employeeId, status: { not: 'CANCELLED' }, startAt: { lt: p.endTime! }, endAt: { gt: p.actualTime! } } });
+      if (own) add('DOUBLE_ASSIGNMENT', p.date, 'Replacement presence overlaps the replacement employee\'s own shift', p.employeeId, own.id, 'CRITICAL', `|${p.id}`);
+    }
+    const stale = await ctx.db.absence.findMany({ where: { status: 'OBSERVED', date: { gte: d(from), lte: d(to), lt: addDays(d(ymd(now)), -staleDays) } } });
+    for (const ab of stale) add('ABSENCE_NOT_QUALIFIED', ab.date, `Observed absence not yet qualified by HR after ${staleDays} days (theoretical hours unchanged, no payroll effect until qualified)`, ab.employeeId, ab.assignmentId ?? undefined, 'INFO', `|${ab.id}`);
+
+    const keys = new Set(found.map((f) => f.key));
+    if (found.length) await ctx.db.controlAnomaly.createMany({ data: found, skipDuplicates: true });
+    const autoResolved = await ctx.db.controlAnomaly.updateMany({ where: { date: { gte: d(from), lte: d(to) }, status: 'OPEN', key: { notIn: [...keys] } }, data: { status: 'RESOLVED', resolution: 'Auto-resolved: no longer detected', resolvedAt: new Date(), resolvedBy: 'system' } });
+    await this.audit.log(ctx, 'DETECT_ANOMALIES', 'controlAnomaly', null, null, { from, to, detected: found.length, autoResolved: autoResolved.count });
+    return { detected: found.length, autoResolved: autoResolved.count };
+  }
+
+  async resolveAnomaly(ctx: Ctx, id: string, body: unknown) {
+    const dto = parse(z.object({ status: z.enum(['RESOLVED', 'IGNORED', 'OPEN']), resolution: z.string().min(2).max(1000) }), body);
+    const a = await ctx.db.controlAnomaly.findUnique({ where: { id } });
+    if (!a) throw notFound('Anomaly');
+    await ctx.db.controlAnomaly.update({ where: { id }, data: { status: dto.status, resolution: dto.resolution, resolvedBy: ctx.user.name, resolvedAt: new Date() } });
+    await this.audit.log(ctx, 'RESOLVE', 'controlAnomaly', id, { status: a.status }, dto);
+    return { ok: true };
+  }
+
+  // ── Overtime calculation ──
+  async calculateOvertime(ctx: Ctx, body: unknown) {
+    const { from, to } = parse(Range, body);
+    return calculateOvertime(ctx.db, from, to, async (n) => this.audit.log(ctx, 'CALCULATE_OVERTIME', 'overtime', null, null, { from, to, upserted: n }));
+  }
+}
+
+export async function calculateOvertime(db: TenantDb, from: string, to: string, onDone?: (n: number) => Promise<void>) {
+  const rule = await db.workTimeRule.findFirst({ where: { active: true }, orderBy: { effectiveFrom: 'desc' } });
+  const threshold = await getSetting(db, 'overtime.minimumMinutes', 15);
+  const holidays = new Set((await db.publicHoliday.findMany({ where: { date: { gte: d(from), lte: d(to) } } })).map((h) => ymd(h.date)));
+  const events = await db.attendanceEvent.findMany({ where: { date: { gte: d(from), lte: d(to) }, status: { notIn: ['SUPERSEDED', 'REJECTED'] } } });
+  const assigns = await db.scheduleAssignment.findMany({ where: { date: { gte: d(from), lte: d(to) }, status: { not: 'CANCELLED' } }, include: { events: true, replacements: true } });
+  const byEmpDay = new Map<string, { employeeId: string; date: string; planned: number; intervals: [Date, Date][]; replacement: boolean; ownShift: boolean; assignmentId?: string }>();
+  const get = (employeeId: string, date: string) => {
+    const k = `${employeeId}|${date}`;
+    if (!byEmpDay.has(k)) byEmpDay.set(k, { employeeId, date, planned: 0, intervals: [], replacement: false, ownShift: false });
+    return byEmpDay.get(k)!;
+  };
+  for (const a of assigns) {
+    const g = get(a.employeeId, ymd(a.date));
+    g.planned += minutesBetween(a.startAt, a.endAt);
+    g.ownShift = true;
+    g.assignmentId = g.assignmentId ?? a.id;
+    const c = compare(a, a.events, false);
+    if (c.arrival && c.departure && c.departure > c.arrival && !c.absent) g.intervals.push([c.arrival, c.departure]);
+  }
+  for (const e of events.filter((x) => x.type === 'REPLACEMENT_PRESENCE' && x.actualTime && x.endTime)) {
+    const g = get(e.employeeId, ymd(e.date));
+    g.intervals.push([e.actualTime!, e.endTime!]);
+    g.replacement = true;
+  }
+  let n = 0;
+  for (const g of byEmpDay.values()) {
+    const actual = g.intervals.reduce((s, [a, b]) => s + minutesBetween(a, b), 0);
+    const excess = actual - g.planned;
+    if (excess < threshold) continue;
+    const night = g.intervals.reduce((s, [a, b]) => s + nightMinutes(a, b, rule?.nightStart, rule?.nightEnd), 0);
+    const nightShare = actual ? night / actual : 0;
+    const holiday = holidays.has(g.date);
+    const rest = !g.ownShift;
+    const split = { dayMinutes: 0, nightMinutes: 0, restDayMinutes: 0, holidayMinutes: 0 };
+    if (holiday) split.holidayMinutes = excess;
+    else if (rest) split.restDayMinutes = excess;
+    else { split.nightMinutes = Math.round(excess * nightShare); split.dayMinutes = excess - split.nightMinutes; }
+    const dedupKey = `${g.employeeId}|${g.date}`;
+    const existing = await db.overtime.findUnique({ where: { dedupKey } });
+    if (existing && existing.status !== 'CALCULATED') continue; // never overwrite submitted / validated hours
+    const data = { employeeId: g.employeeId, date: d(g.date), assignmentId: g.assignmentId ?? null, plannedMinutes: g.planned, actualMinutes: actual, excessMinutes: excess, fromReplacement: g.replacement, ...split };
+    if (existing) await db.overtime.update({ where: { dedupKey }, data });
+    else await db.overtime.create({ data: { ...data, dedupKey } });
+    n++;
+  }
+  if (onDone) await onDone(n);
+  return { upserted: n };
+}
+
+@ApiTags('attendance')
+@Controller('attendance')
+export class AttendanceController {
+  constructor(private svc: AttendanceService) {}
+  @Get('day') @Perm('attendance.view') day(@C() ctx: Ctx, @Query('date') date: string, @Query('siteId') siteId?: string, @Query('postId') postId?: string) { return this.svc.day(ctx, date, siteId, postId); }
+  @Post('observations') @Perm('attendance.create') obs(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.observation(ctx, b); }
+  @Post('events') @Perm('attendance.create') record(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.record(ctx, b); }
+  @Post('replacements') @Perm('attendance.create') replace(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.replace(ctx, b); }
+  @Post('replacements/:id/times') @Perm('attendance.create') times(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.completeReplacement(ctx, id, b); }
+  @Post('device/:provider') @Perm('attendance.create') device(@C() ctx: Ctx, @Param('provider') p: string, @Body() b: unknown) { return this.svc.deviceImport(ctx, p, b); }
+  @Post('anomalies/detect') @Perm('attendance.view') detect(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.detect(ctx, b); }
+  @Post('anomalies/:id/resolve') @Perm('attendance.create', 'qualification.validate') resolve(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.resolveAnomaly(ctx, id, b); }
+  @Post('overtime/calculate') @Perm('overtime.create', 'overtime.validate') ot(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.calculateOvertime(ctx, b); }
+}

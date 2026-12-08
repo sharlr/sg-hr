@@ -1,0 +1,9 @@
+# Keep Linux line endings for files executed inside containers
+*.sh            text eol=lf
+Dockerfile*     text eol=lf
+*.sql           text eol=lf
+*.prisma        text eol=lf
+docker-compose.yml text eol=lf
+# Binary assets
+*.png  binary
+*.pdf  binary

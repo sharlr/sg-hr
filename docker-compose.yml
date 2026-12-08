@@ -1,0 +1,143 @@
+# Super Gestion - HR — isolated Docker Compose project.
+# Dedicated network, volumes, database server, Redis and credentials. Database and Redis are NOT published.
+# Only the web UI (127.0.0.1:19008) and the API (127.0.0.1:4300, for Swagger docs) are bound, to localhost only.
+name: s3-gestion
+
+x-api-env: &api-env
+  CONTROL_DATABASE_URL: postgresql://${PG_USER}:${PG_PASSWORD}@postgres:5432/s3_control
+  PG_HOST: postgres
+  PG_PORT: "5432"
+  PG_USER: ${PG_USER}
+  PG_PASSWORD: ${PG_PASSWORD}
+  TENANT_DB_PREFIX: s3_t_
+  TENANT_CONNECTION_LIMIT: "5"
+  JWT_SECRET: ${JWT_SECRET}
+  JWT_TTL: 8h
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
+  PLATFORM_ADMIN_TOKEN: ${PLATFORM_ADMIN_TOKEN}
+  DEMO_TENANT: "true"
+  DEMO_PASSWORD: ${DEMO_PASSWORD}
+  FILES_DIR: /data/files
+  BACKUP_DIR: /backups
+  APP_TIMEZONE: Africa/Djibouti
+  TZ: UTC
+  APP_VERSION: ${APP_VERSION:-dev}
+
+services:
+  postgres:
+    image: postgis/postgis:17-3.5
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: s3_control
+      TZ: UTC
+    command: ["postgres", "-c", "max_connections=300", "-c", "shared_buffers=256MB", "-c", "log_min_duration_statement=2000"]
+    volumes:
+      - s3_pgdata:/var/lib/postgresql/data
+    networks: [s3_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d s3_control"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    volumes:
+      - s3_redis:/data
+    networks: [s3_net]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $$REDIS_PASSWORD ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+
+  api:
+    build: { context: ./api, target: runtime }
+    image: s3-gestion-api:latest
+    restart: unless-stopped
+    environment:
+      <<: *api-env
+      PROCESS_ROLE: api
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    volumes:
+      - s3_files:/data/files
+      - s3_backups:/backups:ro
+    networks: [s3_net]
+    ports:
+      - "127.0.0.1:4300:4000"
+
+  worker:
+    image: s3-gestion-api:latest
+    restart: unless-stopped
+    environment:
+      <<: *api-env
+      PROCESS_ROLE: worker
+    depends_on:
+      api: { condition: service_started }
+    volumes:
+      - s3_files:/data/files
+    networks: [s3_net]
+    healthcheck: { disable: true }
+
+  web:
+    build: { context: ./web, dockerfile: Dockerfile.prebuilt }
+    image: s3-gestion-web:latest
+    restart: unless-stopped
+    environment:
+      API_INTERNAL_URL: http://api:4000
+      NODE_ENV: production
+    depends_on:
+      api: { condition: service_started }
+    networks: [s3_net]
+    ports:
+      - "127.0.0.1:19008:3000"
+
+  backup:
+    image: postgis/postgis:17-3.5
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/scripts/backup-loop.sh"]
+    environment:
+      PGHOST: postgres
+      PGUSER: ${PG_USER}
+      PGPASSWORD: ${PG_PASSWORD}
+      BACKUP_INTERVAL_SECONDS: "86400"
+      BACKUP_RETENTION_DAYS: "14"
+    volumes:
+      - s3_backups:/backups
+      - ./scripts:/scripts:ro
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [s3_net]
+
+  # one-off test runner: docker compose --profile test run --rm api-test
+  api-test:
+    profiles: ["test"]
+    build: { context: ./api, target: build }
+    image: s3-gestion-api-test:latest
+    environment:
+      <<: *api-env
+      PROCESS_ROLE: test
+      DEMO_TENANT: "false"
+    command: ["npx", "jest", "--runInBand"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    networks: [s3_net]
+
+networks:
+  s3_net:
+    name: s3_gestion_net
+
+volumes:
+  s3_pgdata: { name: s3_gestion_pgdata }
+  s3_redis: { name: s3_gestion_redis }
+  s3_files: { name: s3_gestion_files }
+  s3_backups: { name: s3_gestion_backups }

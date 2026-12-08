@@ -1,0 +1,121 @@
+'use client';
+import { useState } from 'react';
+import { useI18n } from '@/lib/i18n';
+import { api } from '@/lib/api';
+import { addDaysStr, todayStr, useFetch } from '@/lib/hooks';
+import { useSession } from '@/lib/session';
+import { Badge, Button, Card, DataTable, Drawer, Empty, ErrorState, Field, Input, Kpi, Loading, PageHeader, Select, StatusBadge, Tabs, Textarea, useToast } from '@/components/ui';
+import { RefSelect, ResourceView } from '@/components/resource';
+import { Guard } from '@/components/shell';
+
+const TYPES = ['ARRIVAL', 'LATE_ARRIVAL', 'DEPARTURE', 'ABSENCE_OBSERVED', 'EVACUATION'];
+
+function Board() {
+  const { t } = useI18n();
+  const { can } = useSession();
+  const toast = useToast();
+  const [date, setDate] = useState(todayStr());
+  const [siteId, setSiteId] = useState('');
+  const [filter, setFilter] = useState('');
+  const { data, loading, error, reload } = useFetch<any>('attendance/day', { date, siteId });
+  const [ev, setEv] = useState<any>(null);
+  const [rep, setRep] = useState<any>(null);
+  const [repTimes, setRepTimes] = useState<any>(null);
+  const now = () => new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Djibouti', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+  const submitEv = async () => { try { await api.post('attendance/events', ev); toast.push(t('c.saved')); setEv(null); reload(); } catch (e) { toast.error(e); } };
+  const submitRep = async () => { try { await api.post('attendance/replacements', rep); toast.push(t('c.saved')); setRep(null); reload(); } catch (e) { toast.error(e); } };
+  const rows = (data?.rows ?? []).filter((r: any) => !filter || (filter === 'NC' ? !r.events.length : filter === 'LATE' ? r.comparison.lateMinutes > 0 : filter === 'ABS' ? r.comparison.absent : filter === 'REP' ? r.replacements.length : true));
+  return (
+    <div className="space-y-4">
+      <p className="rounded-md border border-navy-100 bg-white px-3 py-2 text-xs text-navy">ℹ {t('p.att.factsOnly')}</p>
+      <Card><div className="flex flex-wrap items-end gap-3">
+        <Field label={t('f.date')}><Input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></Field>
+        <div className="w-80"><Field label={t('f.siteId')}><RefSelect resource="sites" value={siteId} onChange={(v) => setSiteId(v ?? '')} placeholder={t('c.all')} /></Field></div>
+        <Field label={t('c.filters')}><Select value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={t('c.all')} options={[{ value: 'NC', label: t('p.att.notControlled') }, { value: 'LATE', label: t('p.att.late') }, { value: 'ABS', label: t('k.absences') }, { value: 'REP', label: t('e.REPLACEMENT') }]} /></Field>
+        <Button onClick={reload}>{t('c.refresh')}</Button>
+      </div></Card>
+      {loading && !data ? <Loading /> : error ? <ErrorState error={error} onRetry={reload} /> : data && <>
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
+          <Kpi label={t('e.PLANNED')} value={data.kpi.planned} /><Kpi label={t('k.controlled')} value={data.kpi.controlled} /><Kpi label={t('e.ARRIVAL')} value={data.kpi.present} />
+          <Kpi label={t('p.att.late')} value={data.kpi.late} tone={data.kpi.late ? 'warn' : undefined} /><Kpi label={t('k.absences')} value={data.kpi.absent} tone={data.kpi.absent ? 'warn' : undefined} />
+          <Kpi label={t('e.EVACUATION')} value={data.kpi.evacuated} /><Kpi label={t('e.REPLACEMENT')} value={data.kpi.replaced} /><Kpi label={t('p.att.notControlled')} value={data.kpi.notControlled} tone={data.kpi.notControlled ? 'crit' : undefined} />
+        </div>
+        <Card pad={false} title={`${t('nav.attendance')} — ${rows.length}`}>{!rows.length ? <Empty /> : <DataTable dense rows={rows} cols={[
+          { key: 'p', label: t('f.postId'), render: (r: any) => <span className="text-xs"><b>{r.post?.code}</b><br />{r.post?.site?.name}</span> },
+          { key: 'e', label: t('c.employee'), render: (r: any) => <span>{r.employee.matricule} {r.employee.lastName} {r.employee.firstName}</span> },
+          { key: 'pl', label: t('p.att.planned'), render: (r: any) => `${r.startLocal}–${r.endLocal}` },
+          { key: 'ac', label: t('p.att.actual'), render: (r: any) => r.comparison.absent ? <Badge tone="crit">{t('e.ABSENCE_OBSERVED')}</Badge> : r.comparison.arrival ? `${r.comparison.arrival}–${r.comparison.departure ?? '…'}` : <span className="text-slate-400">—</span> },
+          { key: 'dv', label: '±', render: (r: any) => <span className="text-xs">{r.comparison.lateMinutes > 0 && <Badge tone="warn">+{r.comparison.lateMinutes} min</Badge>} {r.comparison.earlyMinutes > 0 && <Badge tone="warn">-{r.comparison.earlyMinutes} min</Badge>} {r.comparison.evacuated && <Badge tone="crit">{t('e.EVACUATION')}{r.comparison.evacuationEnd ? ` ${r.comparison.evacuationEnd}` : ' ?'}</Badge>}</span> },
+          { key: 'rp', label: t('p.att.replacement'), render: (r: any) => r.replacements.map((x: any) => <span key={x.id} className="block text-xs">{x.replacementEmployee.lastName} {x.startLocal ?? '?'}–{x.endLocal ?? '?'} {(!x.startLocal || !x.endLocal) && can('attendance.create') && <button className="text-teal-700 underline" onClick={() => setRepTimes({ id: x.id, start: x.startLocal ?? '', end: x.endLocal ?? '' })}>⏱</button>}</span>) },
+          { key: 'n', label: '#', render: (r: any) => <span className="text-xs text-slate-500">{r.events.length}</span> },
+          { key: 'a', label: t('c.actions'), render: (r: any) => can('attendance.create') && <div className="flex flex-wrap gap-1">
+            {!r.comparison.arrival && !r.comparison.absent && <Button size="sm" variant="teal" onClick={() => api.post('attendance/events', { employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'ARRIVAL', time: now() }).then(reload).catch(toast.error)}>{t('e.ARRIVAL')}</Button>}
+            {r.comparison.arrival && !r.comparison.departure && <Button size="sm" onClick={() => api.post('attendance/events', { employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'DEPARTURE', time: now() }).then(reload).catch(toast.error)}>{t('e.DEPARTURE')}</Button>}
+            <Button size="sm" variant="ghost" onClick={() => setEv({ employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'LATE_ARRIVAL', time: now(), _who: `${r.employee.lastName} ${r.startLocal}–${r.endLocal}` })}>…</Button>
+            {r.comparison.absent && !r.replacements.length && <Button size="sm" variant="ghost" onClick={() => setRep({ assignmentId: r.id, _who: r.employee.lastName })}>{t('p.att.replace')}</Button>}
+            {!r.comparison.absent && !r.comparison.arrival && <Button size="sm" variant="ghost" onClick={() => setRep({ assignmentId: r.id, _who: r.employee.lastName })}>{t('p.att.replace')}</Button>}
+          </div> },
+        ]} />}</Card>
+        {data.unplanned.length > 0 && <Card title={t('p.att.unplanned')} pad={false}><DataTable dense rows={data.unplanned} cols={[{ key: 'e', label: t('c.employee'), render: (r: any) => `${r.employee.matricule} ${r.employee.lastName}` }, { key: 'type', label: t('f.type'), render: (r: any) => t(`e.${r.type}`) }, { key: 'timeLocal', label: t('c.time') }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> }]} /></Card>}
+      </>}
+      <Drawer open={!!ev} onClose={() => setEv(null)} title={`${t('p.att.record')} — ${ev?._who ?? ''}`} footer={<><Button onClick={() => setEv(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={submitEv}>{t('c.save')}</Button></>}>
+        {ev && <div className="space-y-3">
+          <Field label={t('f.type')} required><Select value={ev.type} onChange={(e) => setEv({ ...ev, type: e.target.value })} options={TYPES.map((x) => ({ value: x, label: t(`e.${x}`) }))} /></Field>
+          {ev.type !== 'ABSENCE_OBSERVED' && <Field label={ev.type === 'EVACUATION' ? 'Heure de constat / Observed at' : t('c.time')}><Input type="time" value={ev.time ?? ''} onChange={(e) => setEv({ ...ev, time: e.target.value })} /></Field>}
+          {ev.type === 'EVACUATION' && <Field label={t('c.endTime')} hint="Heure de départ effectif / actual leave time"><Input type="time" value={ev.endTime ?? ''} onChange={(e) => setEv({ ...ev, endTime: e.target.value || undefined })} /></Field>}
+          <Field label={t('f.notes')}><Textarea value={ev.notes ?? ''} onChange={(e) => setEv({ ...ev, notes: e.target.value })} /></Field>
+          {ev.type === 'ABSENCE_OBSERVED' && <p className="text-xs text-slate-500">{t('p.att.origShiftKept')}</p>}
+        </div>}
+      </Drawer>
+      <Drawer open={!!rep} onClose={() => setRep(null)} title={`${t('p.att.replace')} — ${rep?._who ?? ''}`} footer={<><Button onClick={() => setRep(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={submitRep}>{t('c.save')}</Button></>}>
+        {rep && <div className="space-y-3">
+          <p className="rounded bg-pale p-2 text-xs text-slate-600">{t('p.att.origShiftKept')}</p>
+          <Field label={t('p.att.replacement')} required><RefSelect resource="employees" value={rep.replacementEmployeeId} onChange={(v) => setRep({ ...rep, replacementEmployeeId: v })} /></Field>
+          <div className="grid grid-cols-2 gap-3"><Field label={t('f.startTime')}><Input type="time" value={rep.start ?? ''} onChange={(e) => setRep({ ...rep, start: e.target.value || undefined })} /></Field><Field label={t('f.endTime')}><Input type="time" value={rep.end ?? ''} onChange={(e) => setRep({ ...rep, end: e.target.value || undefined })} /></Field></div>
+          <Field label={t('f.notes')}><Textarea value={rep.notes ?? ''} onChange={(e) => setRep({ ...rep, notes: e.target.value })} /></Field>
+        </div>}
+      </Drawer>
+      <Drawer open={!!repTimes} onClose={() => setRepTimes(null)} title={t('p.att.replacement')} footer={<Button variant="primary" onClick={async () => { try { await api.post(`attendance/replacements/${repTimes.id}/times`, { start: repTimes.start || undefined, end: repTimes.end || undefined }); setRepTimes(null); reload(); } catch (e) { toast.error(e); } }}>{t('c.save')}</Button>}>
+        {repTimes && <div className="grid grid-cols-2 gap-3"><Field label={t('f.startTime')}><Input type="time" value={repTimes.start} onChange={(e) => setRepTimes({ ...repTimes, start: e.target.value })} /></Field><Field label={t('f.endTime')}><Input type="time" value={repTimes.end} onChange={(e) => setRepTimes({ ...repTimes, end: e.target.value })} /></Field></div>}
+      </Drawer>
+    </div>
+  );
+}
+
+function Anomalies() {
+  const { t } = useI18n();
+  const { can } = useSession();
+  const toast = useToast();
+  const [k, setK] = useState(0);
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="space-y-3">
+      <div className="flex justify-end"><Button variant="primary" loading={busy} onClick={async () => { setBusy(true); try { const r = await api.post('attendance/anomalies/detect', { from: addDaysStr(todayStr(), -14), to: todayStr() }); toast.push(`${t('c.done')} — ${r.detected} / auto: ${r.autoResolved}`); setK((x) => x + 1); } catch (e) { toast.error(e); } finally { setBusy(false); } }}>{t('p.att.detectRange')}</Button></div>
+      <ResourceView key={k} name="control-anomalies" title={t('k.anomalies')} extraActions={(r, reload) => r.status === 'OPEN' && (can('attendance.create') || can('qualification.validate')) ? <Button size="sm" variant="ghost" onClick={async () => { const resolution = prompt(t('f.resolution')); if (!resolution) return; try { await api.post(`attendance/anomalies/${r.id}/resolve`, { status: 'RESOLVED', resolution }); reload(); } catch (e) { toast.error(e); } }}>✓</Button> : null} />
+    </div>
+  );
+}
+
+function Device() {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [txt, setTxt] = useState(JSON.stringify({ records: [{ badge: 'S3000040', at: new Date().toISOString(), direction: 'IN' }] }, null, 2));
+  const [res, setRes] = useState<any>(null);
+  return <Card title={t('p.att.device')}>
+    <p className="mb-2 text-xs text-slate-500">Adaptateur « SIMULATED » : la compatibilité d&apos;un matériel réel (fabricant, modèle, SDK) doit être confirmée avant mise en production.</p>
+    <Textarea rows={8} className="font-mono text-xs" value={txt} onChange={(e) => setTxt(e.target.value)} />
+    <div className="mt-2 flex items-center gap-3"><Button variant="primary" onClick={async () => { try { setRes(await api.post('attendance/device/SIMULATED', JSON.parse(txt))); } catch (e) { toast.error(e); } }}>{t('c.run')}</Button>{res && <span className="text-sm">{t('c.done')}: {res.created} · rejet: {res.rejected.length} {res.rejected.map((r: any) => `${r.badge}:${r.reason}`).join(', ')}</span>}</div>
+  </Card>;
+}
+
+export default function Page() {
+  const { t } = useI18n();
+  const [tab, setTab] = useState('b');
+  return (
+    <Guard perm="attendance.view">
+      <PageHeader title={t('nav.attendance')} crumbs={[{ label: t('nav.g.control') }, { label: t('nav.attendance') }]} />
+      <Tabs tabs={[{ key: 'b', label: t('nav.attendance') }, { key: 'a', label: t('k.anomalies') }, { key: 'd', label: t('p.att.device') }]} active={tab} onChange={setTab} />
+      {tab === 'b' && <Board />}{tab === 'a' && <Anomalies />}{tab === 'd' && <Device />}
+    </Guard>
+  );
+}

@@ -1,0 +1,14 @@
+# secrets — never commit
+.env
+.env.*
+!.env.example
+# dependencies / build output
+node_modules/
+**/node_modules/
+web/.next/
+api/dist/
+api/generated/
+*.tsbuildinfo
+# local analysis / tooling caches
+graphify-out/
+*.log

@@ -1,0 +1,38 @@
+// Super Gestion - HR — CONTROL (platform) database.
+// Holds the tenant registry only. Business data lives in one database per tenant.
+
+generator client {
+  provider      = "prisma-client-js"
+  output        = "../../generated/control"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("CONTROL_DATABASE_URL")
+}
+
+model Tenant {
+  id            String    @id @default(uuid())
+  code          String    @unique
+  name          String
+  dbName        String    @unique
+  status        String    @default("PROVISIONING") // PROVISIONING, ACTIVE, SUSPENDED, FAILED
+  isDemo        Boolean   @default(false)
+  defaultLocale String    @default("fr")
+  timezone      String    @default("Africa/Djibouti")
+  features      String[]  @default([])
+  schemaVersion String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  logs          TenantLog[]
+}
+
+model TenantLog {
+  id       String   @id @default(uuid())
+  tenantId String
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  action   String
+  detail   String?
+  at       DateTime @default(now())
+}

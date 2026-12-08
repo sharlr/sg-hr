@@ -1,0 +1,249 @@
+import { Body, Controller, Get, Injectable, Param, Post, Query } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { z } from 'zod';
+import { Prisma } from '../../generated/tenant';
+import { C, Ctx, Perm } from '../common/context';
+import { parse, zDate } from '../common/validation';
+import { DomainError, notFound } from '../common/errors';
+import { AuditService } from '../common/audit.service';
+import { addDays, d, isoWeekday, ymd } from '../common/dates';
+import { num, round2 } from '../common/num';
+import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
+import { getSetting, notifyEmployees, notifyRoles } from './shared';
+import type { TenantDb } from '../tenancy/tenant-clients.service';
+
+const LeaveReq = z.object({ employeeId: z.string().uuid(), leaveTypeId: z.string().uuid(), startDate: zDate, endDate: zDate, reason: z.string().max(1000).optional() });
+
+/** Working days between two dates, excluding configured weekend days (Djibouti: Friday=5) and public holidays. */
+export async function countLeaveDays(db: TenantDb, start: Date, end: Date) {
+  const weekend = await getSetting<number[]>(db, 'leave.weekendDays', [5]);
+  const hol = new Set((await db.publicHoliday.findMany({ where: { date: { gte: start, lte: end } } })).map((h) => ymd(h.date)));
+  let n = 0;
+  for (let x = start; x <= end; x = addDays(x, 1)) if (!weekend.includes(isoWeekday(x)) && !hol.has(ymd(x))) n++;
+  return n;
+}
+
+@Injectable()
+export class LeaveService {
+  constructor(private audit: AuditService) {}
+
+  async balance(db: TenantDb | Prisma.TransactionClient, employeeId: string, leaveTypeId: string, year: number) {
+    return db.leaveBalance.upsert({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year } }, update: {}, create: { employeeId, leaveTypeId, year } });
+  }
+
+  async request(ctx: Ctx, body: unknown) {
+    const dto = parse(LeaveReq, body);
+    const isSelf = ctx.user.employeeId === dto.employeeId;
+    if (!isSelf && !ctx.user.perms.has('*') && !ctx.user.perms.has('leave.create') && !ctx.user.perms.has('leave.*')) throw new DomainError('FORBIDDEN', 'Missing permission: leave.create', 403);
+    const emp = await ctx.db.employee.findFirst({ where: { id: dto.employeeId, ...(isSelf ? {} : employeeScope(ctx.user)) } });
+    if (!emp) throw notFound('Employee');
+    const type = await ctx.db.leaveType.findUnique({ where: { id: dto.leaveTypeId } });
+    if (!type || !type.active) throw new DomainError('INVALID_REFERENCE', 'Unknown leave type', 400);
+    const s = d(dto.startDate), e = d(dto.endDate);
+    if (e < s) throw new DomainError('CONSTRAINT_VIOLATION', 'End date before start date', 400);
+    if (s.getUTCFullYear() !== e.getUTCFullYear()) throw new DomainError('VALIDATION_FAILED', 'A leave request cannot span two calendar years; split it', 400);
+    const overlap = await ctx.db.leaveRequest.findFirst({ where: { employeeId: dto.employeeId, status: { in: ['REQUESTED', 'APPROVED'] }, startDate: { lte: e }, endDate: { gte: s } } });
+    if (overlap) throw new DomainError('LEAVE_OVERLAP', 'Overlapping leave request exists', 409);
+    const days = await countLeaveDays(ctx.db, s, e);
+    if (days <= 0) throw new DomainError('VALIDATION_FAILED', 'No working day in the requested period', 400);
+    if (num(type.annualDays) > 0 || num(type.accrualPerMonth) > 0) {
+      const b = await this.balance(ctx.db, dto.employeeId, type.id, s.getUTCFullYear());
+      const available = num(b.entitled) + num(b.carried) - num(b.taken);
+      if (days > available) throw new DomainError('INSUFFICIENT_BALANCE', `Insufficient balance (${available} days available, ${days} requested)`, 409, { available, days });
+    }
+    const r = await ctx.db.leaveRequest.create({ data: { employeeId: dto.employeeId, leaveTypeId: type.id, startDate: s, endDate: e, days, reason: dto.reason, createdBy: ctx.user.name } });
+    await notifyRoles(ctx.db, ['HR_MANAGER', 'HR_OFFICER', 'MANAGER'], 'Demande de congé', `${emp.matricule} ${emp.lastName} — ${type.name} ${dto.startDate} → ${dto.endDate} (${days} j)`, '/hr/leave');
+    await this.audit.log(ctx, 'CREATE', 'leaveRequest', r.id, null, { ...dto, days });
+    return serialize(r, DATE_ONLY);
+  }
+
+  /** Approval: updates balance, creates ONE approved absence (source LEAVE) — the payroll interface uses it when unpaid. */
+  async decide(ctx: Ctx, id: string, body: unknown) {
+    const dto = parse(z.object({ approve: z.boolean(), comment: z.string().max(1000).optional() }), body);
+    const r = await ctx.db.leaveRequest.findFirst({ where: { id, employee: employeeScope(ctx.user) }, include: { leaveType: true, employee: true } });
+    if (!r) throw notFound('Leave request');
+    if (r.status !== 'REQUESTED') throw new DomainError('INVALID_STATE', 'Request already decided', 409);
+    if (r.employeeId === ctx.user.employeeId) throw new DomainError('SELF_APPROVAL', 'You cannot approve your own leave', 403);
+    const conflicts: string[] = [];
+    await ctx.db.$transaction(async (tx) => {
+      await tx.leaveRequest.update({ where: { id }, data: { status: dto.approve ? 'APPROVED' : 'REJECTED', decidedBy: ctx.user.name, decidedAt: new Date() } });
+      if (!dto.approve) return;
+      if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
+        const b = await this.balance(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear());
+        await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: num(b.taken) + num(r.days) } });
+      }
+      const absType = await tx.absenceType.findUnique({ where: { code: r.leaveType.paid ? 'CONGE' : 'CONGE_SS' } });
+      const overlap = await tx.absence.findFirst({ where: { employeeId: r.employeeId, status: { not: 'REJECTED' }, date: { lte: r.endDate }, endDate: { gte: r.startDate } } });
+      if (overlap) throw new DomainError('DUPLICATE_ABSENCE', `An absence already exists on ${ymd(overlap.date)} — resolve it before approving`, 409);
+      await tx.absence.create({ data: { employeeId: r.employeeId, date: r.startDate, endDate: r.endDate, hours: num(r.days) * 8, source: 'LEAVE', absenceTypeId: absType?.id, status: 'APPROVED', justified: true, paid: r.leaveType.paid, leaveRequestId: r.id, dedupKey: `LEAVE|${r.id}`, notes: r.leaveType.name, createdBy: ctx.user.name } });
+      const shifts = await tx.scheduleAssignment.findMany({ where: { employeeId: r.employeeId, status: { not: 'CANCELLED' }, date: { gte: r.startDate, lte: r.endDate } } });
+      shifts.forEach((s) => conflicts.push(ymd(s.date)));
+    });
+    if (conflicts.length) await notifyRoles(ctx.db, ['PLANNER'], 'Congé approuvé sur postes planifiés', `${r.employee.matricule}: ${conflicts.join(', ')} — remplacement à prévoir`, '/planning/schedule', 'warning');
+    await notifyEmployees(ctx.db, [r.employeeId], `Congé ${dto.approve ? 'approuvé' : 'refusé'}`, `${ymd(r.startDate)} → ${ymd(r.endDate)}`, '/hr/leave');
+    await this.audit.log(ctx, dto.approve ? 'APPROVE' : 'REJECT', 'leaveRequest', id, { status: 'REQUESTED' }, { status: dto.approve ? 'APPROVED' : 'REJECTED', planningConflicts: conflicts }, dto.comment);
+    return { ok: true, planningConflicts: conflicts };
+  }
+
+  async cancel(ctx: Ctx, id: string) {
+    const r = await ctx.db.leaveRequest.findUnique({ where: { id }, include: { leaveType: true } });
+    if (!r) throw notFound('Leave request');
+    if (r.status === 'CANCELLED' || r.status === 'REJECTED') throw new DomainError('INVALID_STATE', 'Nothing to cancel', 409);
+    await ctx.db.$transaction(async (tx) => {
+      if (r.status === 'APPROVED') {
+        const ab = await tx.absence.findUnique({ where: { dedupKey: `LEAVE|${r.id}` } });
+        if (ab?.transmittedAt) throw new DomainError('ALREADY_TRANSMITTED', 'Leave already transmitted to payroll; a regularisation is required', 409);
+        if (ab) await tx.absence.update({ where: { id: ab.id }, data: { status: 'REJECTED', dedupKey: `LEAVE|${r.id}#cancelled`, notes: 'Congé annulé' } });
+        if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
+          const b = await this.balance(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear());
+          await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: Math.max(0, num(b.taken) - num(r.days)) } });
+        }
+      }
+      await tx.leaveRequest.update({ where: { id }, data: { status: 'CANCELLED', decidedBy: ctx.user.name, decidedAt: new Date() } });
+    });
+    await this.audit.log(ctx, 'CANCEL', 'leaveRequest', id, { status: r.status }, { status: 'CANCELLED' });
+    return { ok: true };
+  }
+
+  async list(ctx: Ctx, q: { status?: string; employeeId?: string; page?: string }) {
+    const where: Prisma.LeaveRequestWhereInput = { employee: employeeScope(ctx.user), ...(q.status ? { status: q.status } : {}), ...(q.employeeId ? { employeeId: q.employeeId } : {}) };
+    const page = Math.max(1, parseInt(q.page || '1', 10));
+    const [total, data] = await Promise.all([
+      ctx.db.leaveRequest.count({ where }),
+      ctx.db.leaveRequest.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 50, take: 50, include: { employee: { select: { id: true, matricule: true, lastName: true, firstName: true } }, leaveType: { select: { code: true, name: true, paid: true } } } }),
+    ]);
+    return serialize({ total, page, pageSize: 50, data }, DATE_ONLY);
+  }
+
+  /** Monthly accrual, idempotent per month (guard key in settings). */
+  async accrue(ctx: Ctx, body: unknown) {
+    const { year, month } = parse(z.object({ year: z.coerce.number().int().min(2000), month: z.coerce.number().int().min(1).max(12) }), body);
+    const guard = `leave.accrued.${year}-${String(month).padStart(2, '0')}`;
+    if (await ctx.db.setting.findUnique({ where: { key: guard } })) throw new DomainError('ALREADY_DONE', `Accrual for ${year}-${month} already processed`, 409);
+    const types = await ctx.db.leaveType.findMany({ where: { active: true, accrualPerMonth: { gt: 0 } } });
+    const monthEnd = addDays(d(`${year}-${String(month).padStart(2, '0')}-01`), 31);
+    const emps = await ctx.db.employee.findMany({ where: { deletedAt: null, status: { not: 'EXITED' }, hireDate: { lte: monthEnd } }, select: { id: true } });
+    let n = 0;
+    for (const t of types) for (const e of emps) {
+      const b = await this.balance(ctx.db, e.id, t.id, year);
+      await ctx.db.leaveBalance.update({ where: { id: b.id }, data: { entitled: round2(num(b.entitled) + num(t.accrualPerMonth)) } });
+      n++;
+    }
+    await ctx.db.setting.create({ data: { key: guard, value: { by: ctx.user.name, at: new Date().toISOString(), balances: n } } });
+    await this.audit.log(ctx, 'ACCRUE', 'leaveBalance', null, null, { year, month, balances: n });
+    return { updated: n };
+  }
+
+  async carryForward(ctx: Ctx, body: unknown) {
+    const { fromYear } = parse(z.object({ fromYear: z.coerce.number().int() }), body);
+    const guard = `leave.carried.${fromYear}`;
+    if (await ctx.db.setting.findUnique({ where: { key: guard } })) throw new DomainError('ALREADY_DONE', `Carry-forward from ${fromYear} already processed`, 409);
+    const bals = await ctx.db.leaveBalance.findMany({ where: { year: fromYear }, include: { leaveType: true } });
+    let n = 0;
+    for (const b of bals) {
+      const remaining = num(b.entitled) + num(b.carried) - num(b.taken);
+      const carry = Math.min(Math.max(0, remaining), num(b.leaveType.carryForwardMax));
+      if (carry <= 0) continue;
+      const nb = await this.balance(ctx.db, b.employeeId, b.leaveTypeId, fromYear + 1);
+      await ctx.db.leaveBalance.update({ where: { id: nb.id }, data: { carried: carry } });
+      n++;
+    }
+    await ctx.db.setting.create({ data: { key: guard, value: { by: ctx.user.name, at: new Date().toISOString(), balances: n } } });
+    await this.audit.log(ctx, 'CARRY_FORWARD', 'leaveBalance', null, null, { fromYear, balances: n });
+    return { updated: n };
+  }
+}
+
+@Injectable()
+export class TrainingService {
+  constructor(private audit: AuditService) {}
+
+  async enrol(ctx: Ctx, sessionId: string, body: unknown) {
+    const dto = parse(z.object({ employeeIds: z.array(z.string().uuid()).min(1) }), body);
+    const s = await ctx.db.trainingSession.findUnique({ where: { id: sessionId }, include: { _count: { select: { attendance: true } } } });
+    if (!s) throw notFound('Session');
+    if (s._count.attendance + dto.employeeIds.length > s.capacity) throw new DomainError('CAPACITY_EXCEEDED', `Capacity ${s.capacity} exceeded`, 409);
+    const r = await ctx.db.trainingAttendance.createMany({ data: dto.employeeIds.map((employeeId) => ({ sessionId, employeeId })), skipDuplicates: true });
+    await notifyEmployees(ctx.db, dto.employeeIds, 'Convocation formation', `${s.title} — ${ymd(s.startDate)}`, '/hr/training');
+    await this.audit.log(ctx, 'ENROL', 'trainingSession', sessionId, null, { count: r.count });
+    return { enrolled: r.count };
+  }
+
+  async mark(ctx: Ctx, sessionId: string, body: unknown) {
+    const dto = parse(z.object({ employeeId: z.string().uuid(), attended: z.boolean(), result: z.string().max(200).optional() }), body);
+    await ctx.db.trainingAttendance.update({ where: { sessionId_employeeId: { sessionId, employeeId: dto.employeeId } }, data: { attended: dto.attended, result: dto.result } });
+    await this.audit.log(ctx, 'ATTENDANCE', 'trainingSession', sessionId, null, dto);
+    return { ok: true };
+  }
+
+  /** Completing a session issues certifications (with expiry) to attendees when configured. */
+  async complete(ctx: Ctx, sessionId: string) {
+    const s = await ctx.db.trainingSession.findUnique({ where: { id: sessionId }, include: { attendance: true, provider: true } });
+    if (!s) throw notFound('Session');
+    if (s.status === 'COMPLETED') throw new DomainError('INVALID_STATE', 'Session already completed', 409);
+    let issued = 0;
+    await ctx.db.$transaction(async (tx) => {
+      await tx.trainingSession.update({ where: { id: sessionId }, data: { status: 'COMPLETED' } });
+      if (s.certificationName) {
+        for (const a of s.attendance.filter((x) => x.attended)) {
+          const exp = s.validityMonths ? new Date(Date.UTC(s.endDate.getUTCFullYear(), s.endDate.getUTCMonth() + s.validityMonths, s.endDate.getUTCDate())) : null;
+          await tx.certification.create({ data: { employeeId: a.employeeId, name: s.certificationName, issuer: s.provider?.name, issuedAt: s.endDate, expiresAt: exp } });
+          issued++;
+        }
+      }
+      await tx.trainingNeed.updateMany({ where: { employeeId: { in: s.attendance.filter((x) => x.attended).map((x) => x.employeeId) }, topic: { contains: s.title.split(' ')[0], mode: 'insensitive' }, status: { in: ['APPROVED', 'PLANNED'] } }, data: { status: 'DONE' } });
+    });
+    await this.audit.log(ctx, 'COMPLETE', 'trainingSession', sessionId, null, { certificationsIssued: issued });
+    return { certificationsIssued: issued };
+  }
+
+  async expiring(ctx: Ctx, days: number) {
+    const today = d(new Date());
+    const rows = await ctx.db.certification.findMany({ where: { expiresAt: { lte: addDays(today, days) }, employee: { ...employeeScope(ctx.user), status: { not: 'EXITED' } } }, include: { employee: { select: { id: true, matricule: true, lastName: true, firstName: true } } }, orderBy: { expiresAt: 'asc' } });
+    return serialize(rows.map((r) => ({ ...r, expired: r.expiresAt! < today })), DATE_ONLY);
+  }
+
+  async decideNeed(ctx: Ctx, id: string, body: unknown) {
+    const { approve } = parse(z.object({ approve: z.boolean() }), body);
+    const n = await ctx.db.trainingNeed.findUnique({ where: { id } });
+    if (!n || n.status !== 'REQUESTED') throw new DomainError('INVALID_STATE', 'Need not pending', 409);
+    await ctx.db.trainingNeed.update({ where: { id }, data: { status: approve ? 'APPROVED' : 'REJECTED' } });
+    await this.audit.log(ctx, approve ? 'APPROVE' : 'REJECT', 'trainingNeed', id);
+    return { ok: true };
+  }
+
+  async sessionDetail(ctx: Ctx, id: string) {
+    const s = await ctx.db.trainingSession.findUnique({ where: { id }, include: { provider: true, attendance: { include: { employee: { select: { id: true, matricule: true, lastName: true, firstName: true } } } } } });
+    if (!s) throw notFound('Session');
+    return serialize(s, DATE_ONLY);
+  }
+
+  /** Search employees by competency (and minimum level) or certification. */
+  async searchSkills(ctx: Ctx, q: { competencyId?: string; minLevel?: string; certification?: string }) {
+    const where: Prisma.EmployeeWhereInput = { deletedAt: null, status: { not: 'EXITED' }, ...employeeScope(ctx.user) };
+    if (q.competencyId) where.competencies = { some: { competencyId: q.competencyId, level: { gte: parseInt(q.minLevel || '1', 10) } } };
+    if (q.certification) where.certifications = { some: { name: { contains: q.certification, mode: 'insensitive' }, OR: [{ expiresAt: null }, { expiresAt: { gte: d(new Date()) } }] } };
+    const rows = await ctx.db.employee.findMany({ where, take: 200, orderBy: { matricule: 'asc' }, select: { id: true, matricule: true, lastName: true, firstName: true, competencies: { include: { competency: { select: { name: true } } } }, certifications: { select: { name: true, expiresAt: true } } } });
+    return serialize(rows, DATE_ONLY);
+  }
+}
+
+@ApiTags('leave', 'training')
+@Controller()
+export class LeaveTrainingController {
+  constructor(private leave: LeaveService, private training: TrainingService) {}
+  @Get('leave/requests') @Perm('leave.view') list(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.leave.list(ctx, q); }
+  @Post('leave/requests') request(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.request(ctx, b); }
+  @Post('leave/requests/:id/decide') @Perm('leave.validate') decide(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.leave.decide(ctx, id, b); }
+  @Post('leave/requests/:id/cancel') @Perm('leave.update') cancel(@C() ctx: Ctx, @Param('id') id: string) { return this.leave.cancel(ctx, id); }
+  @Post('leave/accrue') @Perm('leave.validate') accrue(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.accrue(ctx, b); }
+  @Post('leave/carry-forward') @Perm('leave.validate') carry(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.carryForward(ctx, b); }
+
+  @Get('training/sessions/:id') @Perm('training.view') session(@C() ctx: Ctx, @Param('id') id: string) { return this.training.sessionDetail(ctx, id); }
+  @Post('training/sessions/:id/enrol') @Perm('training.update') enrol(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.training.enrol(ctx, id, b); }
+  @Post('training/sessions/:id/attendance') @Perm('training.update') mark(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.training.mark(ctx, id, b); }
+  @Post('training/sessions/:id/complete') @Perm('training.validate', 'training.update') complete(@C() ctx: Ctx, @Param('id') id: string) { return this.training.complete(ctx, id); }
+  @Post('training/needs/:id/decide') @Perm('training.validate') need(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.training.decideNeed(ctx, id, b); }
+  @Get('training/expiring') @Perm('training.view') expiring(@C() ctx: Ctx, @Query('days') days?: string) { return this.training.expiring(ctx, parseInt(days || '60', 10)); }
+  @Get('careers/search') @Perm('careers.view') search(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.training.searchSkills(ctx, q); }
+}

@@ -1,0 +1,30 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html { -webkit-text-size-adjust: 100%; }
+body { @apply bg-pale text-slate-800 antialiased; }
+html[dir='rtl'] body { font-family: 'Segoe UI', Tahoma, 'Noto Sans Arabic', Arial, sans-serif; }
+html[dir='rtl'] .rtl-flip { transform: scaleX(-1); }
+:focus-visible { outline: none; }
+.tabular-nums { font-variant-numeric: tabular-nums; }
+@media print { aside, header.app-top, .no-print { display: none !important; } main { padding: 0 !important; } }
+
+/* ── Dark theme (class-based, toggled by the theme menu: Light / Dark / Auto) ── */
+html.dark body { background: #0B1424; color: #D5DEEA; }
+html.dark .bg-white { background-color: #111E33 !important; }
+html.dark .bg-pale, html.dark .bg-pale\/70, html.dark .bg-pale\/50 { background-color: #17263E !important; }
+html.dark .hover\:bg-pale:hover, html.dark .hover\:bg-pale\/50:hover { background-color: #1B2D49 !important; }
+html.dark .text-navy, html.dark .text-navy-700, html.dark .text-slate-800, html.dark .text-slate-900 { color: #E6EEF8 !important; }
+html.dark .text-slate-700, html.dark .text-slate-600 { color: #B8C6D9 !important; }
+html.dark .text-slate-500, html.dark .text-slate-400 { color: #8A9BB3 !important; }
+html.dark .border-slate-200, html.dark .border-slate-300, html.dark .border-slate-100, html.dark .divide-slate-100 > * + * { border-color: #23344F !important; }
+html.dark .shadow-card { box-shadow: 0 1px 2px rgba(0,0,0,.4); }
+html.dark input, html.dark select, html.dark textarea { background-color: #0E1A2C !important; color: #E6EEF8 !important; border-color: #2A3D5C !important; }
+html.dark .bg-teal-50, html.dark .bg-navy-50 { background-color: #12302A !important; }
+html.dark .bg-amber-50, html.dark .bg-amber-100 { background-color: #3A2C0E !important; color: #F3D58A !important; }
+html.dark .bg-crit-50 { background-color: #3A1616 !important; }
+html.dark .bg-slate-100 { background-color: #1B2A42 !important; }
+html.dark .bg-navy.text-white { background-color: #21866C !important; }
+html.dark .recharts-cartesian-grid line { stroke: #23344F; }
+html.dark .recharts-text { fill: #B8C6D9; }
