@@ -28,6 +28,9 @@ export const T: Record<string, [string, string, string]> = {
   'role.PLANNER': ['Planificateur', 'Planner', 'مخطط'], 'role.CONTROLLER': ['Contrôleur terrain', 'Field controller', 'مراقب ميداني'], 'role.PAYROLL_MANAGER': ['Responsable paie', 'Payroll manager', 'مدير الرواتب'],
   'role.RECRUITER': ['Recruteur', 'Recruiter', 'مسؤول التوظيف'], 'role.MANAGER': ['Manager', 'Manager', 'مدير'], 'role.AUDITOR': ['Auditeur', 'Auditor', 'مدقق'],
   'set.branding': ['Identité de l’organisation', 'Organisation identity', 'هوية المؤسسة'], 'set.companyName': ['Nom de l’organisation (affiché dans la barre supérieure)', 'Organisation name (shown in the top bar)', 'اسم المؤسسة (يظهر في الشريط العلوي)'],
+  'set.logo': ['Logo de l’organisation', 'Organisation logo', 'شعار المؤسسة'], 'set.noLogo': ['Aucun logo', 'No logo', 'لا يوجد شعار'],
+  'set.logoHint': ['PNG, JPG, WEBP ou SVG. Affiché sur la page de connexion de votre organisation.', 'PNG, JPG, WEBP or SVG. Shown on your organisation’s login page.', 'PNG أو JPG أو WEBP أو SVG. يظهر في صفحة تسجيل الدخول لمؤسستك.'],
+  'set.logoUpload': ['Choisir une image…', 'Choose an image…', 'اختيار صورة…'], 'set.logoRemove': ['Retirer le logo', 'Remove logo', 'إزالة الشعار'],
   'set.companyHint': ['Apparaît en haut à gauche de la barre supérieure, pour tous les utilisateurs de votre organisation.', 'Shown at the top left of the top bar for all users of your organisation.', 'يظهر أعلى يسار الشريط العلوي لجميع مستخدمي مؤسستك.'],
   // ── Navigation groups ──
   'nav.g.overview': ['Pilotage', 'Overview', 'القيادة'],

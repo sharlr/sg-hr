@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Req, Res } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags } from '@nestjs/swagger';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
@@ -65,6 +66,20 @@ export class AuthController {
   @Get('branding')
   branding() {
     return { vendorName: VENDOR_NAME, version: process.env.APP_VERSION || 'dev' };
+  }
+
+  /** Public: the tenant's logo for its login page (https://host/<tenant>). 404 when unknown tenant or no logo. */
+  @Public()
+  @Get('logo/:tenant')
+  async logo(@Param('tenant') code: string, @Res() res: Response) {
+    let value: unknown;
+    try {
+      const { db } = await this.clients.forCode(code);
+      value = (await db.setting.findUnique({ where: { key: 'tenant.logo' } }))?.value;
+    } catch { /* unknown or inactive tenant: same answer as "no logo" */ }
+    const m = typeof value === 'string' ? /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(value) : null;
+    if (!m) throw new DomainError('NOT_FOUND', 'No logo', 404);
+    res.set({ 'Content-Type': m[1], 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' }).send(Buffer.from(m[2], 'base64'));
   }
 
   @Get('me')

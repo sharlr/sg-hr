@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { assertConfig, config } from './config';
@@ -15,7 +16,8 @@ async function bootstrap() {
     log.log('Super Gestion - HR worker started');
     return;
   }
-  const app = await NestFactory.create(AppModule, { logger: ['log', 'error', 'warn'] });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { logger: ['log', 'error', 'warn'] });
+  app.useBodyParser('json', { limit: '1mb' }); // organisation logo upload (base64) exceeds the 100 KB default
   app.use(helmet());
   app.setGlobalPrefix('api');
   app.getHttpAdapter().getInstance().set('trust proxy', 1);

@@ -160,15 +160,19 @@ export class AdminService {
   }
 
   async settings(ctx: Ctx) {
-    return serialize(await ctx.db.setting.findMany({ where: { NOT: { key: { startsWith: 'seq.' } } }, orderBy: { key: 'asc' } }), DATE_ONLY);
+    // tenant.logo is a large image, managed by its own upload card
+    return serialize(await ctx.db.setting.findMany({ where: { NOT: [{ key: { startsWith: 'seq.' } }, { key: 'tenant.logo' }] }, orderBy: { key: 'asc' } }), DATE_ONLY);
   }
 
   async saveSetting(ctx: Ctx, key: string, body: unknown) {
     const { value } = parse(z.object({ value: z.any() }), body);
     if (key.startsWith('seq.') || key.startsWith('leave.accrued') || key.startsWith('leave.carried')) throw new DomainError('PROTECTED', 'System key', 400);
+    const isLogo = key === 'tenant.logo';
+    // logo is served publicly on the login page: only raster images (no SVG, which can carry script), max ~500 KB
+    if (isLogo && value !== null && !(typeof value === 'string' && value.length <= 700_000 && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(value))) throw new DomainError('INVALID_LOGO', 'Logo must be a PNG, JPEG or WEBP image under 500 KB', 400);
     const old = await ctx.db.setting.findUnique({ where: { key } });
     await ctx.db.setting.upsert({ where: { key }, update: { value, updatedBy: ctx.user.name }, create: { key, value, updatedBy: ctx.user.name } });
-    await this.audit.log(ctx, 'UPDATE', 'setting', key, old?.value, value);
+    await this.audit.log(ctx, 'UPDATE', 'setting', key, isLogo ? (old?.value ? '[logo]' : null) : old?.value, isLogo ? (value ? '[logo]' : null) : value);
     return { ok: true };
   }
 
