@@ -55,6 +55,12 @@ export function computePayslip(input: {
   employeeId: string; contractId: string; monthlySalary: number; coveredDays: number; periodDays: number;
   fixed: { rubricCode: string; amount: number }[]; variables: { id: string; rubricCode: string; quantity: number | null; amount: number | null; source: string }[];
   rubrics: Map<string, PayrollRubric>; params: { get: (c: string, fb?: number) => number }; brackets: Bracket[]; itsMethod?: ItsMethod;
+  /** payroll template lines of the employee (rubrics already set as fixed elements on the employee are excluded by the caller) */
+  templateLines?: { rubricCode: string; quantity: number | null; amount: number | null }[];
+  /** instalments of loans / advances / garnishments due this period */
+  loans?: { id: string; rubricCode: string; amount: number; label?: string }[];
+  /** named calculation bases: code → rubric codes summed (used by PERCENT_OF_BASE rubrics with baseCode) */
+  bases?: Map<string, string[]>;
 }): CalcResult {
   const { params, rubrics } = input;
   const daysPerMonth = params.get('DAYS_PER_MONTH', 30);
@@ -77,8 +83,12 @@ export function computePayslip(input: {
     const r = rb(f.rubricCode);
     lines.push({ rubricCode: r.code, label: r.label, kind: r.kind, amount: signed(r, f.amount), order: r.displayOrder, source: 'FIXED' });
   }
-  for (const v of input.variables) {
+  const items = [...(input.templateLines ?? []).map((t) => ({ ...t, id: undefined as string | undefined, source: 'TEMPLATE' })), ...input.variables];
+  const percentItems: typeof items = [];
+  for (const v of items) {
     const r = rb(v.rubricCode);
+    // percentage of a named base: computed once every other earning is known
+    if (r.calcMethod === 'PERCENT_OF_BASE' && r.baseCode) { percentItems.push(v); continue; }
     const mult = r.parameterCode ? params.get(r.parameterCode, num(r.multiplier) || 1) : num(r.multiplier) || 1;
     let amount = 0;
     let rate: number | undefined;
@@ -87,6 +97,18 @@ export function computePayslip(input: {
     else if (r.calcMethod === 'PERCENT_OF_BASE') { rate = mult; amount = base * mult; }
     else amount = v.amount ?? 0;
     lines.push({ rubricCode: r.code, label: r.label, kind: r.kind, quantity: v.quantity ?? undefined, rate, amount: signed(r, amount), order: r.displayOrder, source: v.source, sourceRef: v.id });
+  }
+  for (const v of percentItems) {
+    const r = rb(v.rubricCode);
+    const codes = input.bases?.get(r.baseCode!);
+    if (!codes) throw new DomainError('UNKNOWN_BASE', `Calculation base ${r.baseCode} (rubric ${r.code}) is not configured`, 422);
+    const baseAmount = round2(lines.filter((l) => codes.includes(l.rubricCode)).reduce((s, l) => s + l.amount, 0));
+    const mult = r.parameterCode ? params.get(r.parameterCode, num(r.multiplier) || 0) : num(r.multiplier) || 0;
+    lines.push({ rubricCode: r.code, label: r.label, kind: r.kind, base: baseAmount, rate: mult, amount: signed(r, baseAmount * mult), order: r.displayOrder, source: v.source, sourceRef: v.id });
+  }
+  for (const l of input.loans ?? []) {
+    const r = rb(l.rubricCode);
+    lines.push({ rubricCode: r.code, label: l.label ? `${r.label} — ${l.label}` : r.label, kind: r.kind, amount: signed(r, l.amount), order: r.displayOrder, source: 'LOAN', sourceRef: l.id });
   }
   const isRub = (l: Line) => rubrics.get(l.rubricCode);
   const earnings = lines.filter((l) => l.kind === 'EARNING');
@@ -112,6 +134,33 @@ export function computePayslip(input: {
   return { employeeId: input.employeeId, contractId: input.contractId, workedDays, baseSalary: base, gross, socialBase, taxableBase, employeeContrib, employerContrib, incomeTax, otherDeductions, net, lines: lines.sort((a, b) => a.order - b.order) };
 }
 
+/**
+ * Reportable rubrics (carryOver): APPROVED variables of the previous period are copied into this one (status APPROVED, source CARRY_OVER).
+ * Idempotent (key REP:<source variable>). Rejecting the copied variable stops the carry-over for the following months.
+ */
+export async function carryOverVariables(db: TenantDb, periodId: string) {
+  const period = await db.payrollPeriod.findUnique({ where: { id: periodId } });
+  if (!period || period.status === 'CLOSED') return 0;
+  const prev = await db.payrollPeriod.findFirst({ where: { endDate: addDays(period.startDate, -1) } });
+  if (!prev) return 0;
+  const codes = (await db.payrollRubric.findMany({ where: { carryOver: true, active: true }, select: { code: true } })).map((r) => r.code);
+  if (!codes.length) return 0;
+  const vars = await db.payrollVariable.findMany({ where: { periodId: prev.id, status: 'APPROVED', rubricCode: { in: codes }, employee: { OR: [{ exitDate: null }, { exitDate: { gte: period.startDate } }] } } });
+  const res = await db.payrollVariable.createMany({ data: vars.map((v) => ({ periodId, employeeId: v.employeeId, rubricCode: v.rubricCode, quantity: v.quantity, amount: v.amount, source: 'CARRY_OVER', sourceRef: v.id, status: 'APPROVED', approvedBy: 'system', approvedAt: new Date(), idempotencyKey: `REP:${v.id}`, createdBy: 'system' })), skipDuplicates: true });
+  return res.count;
+}
+
+/** Remaining balance of a loan: principal minus every recorded repayment (closed periods, early repayments). */
+export function loanRemaining(l: { principal: Prisma.Decimal | number; repayments: { amount: Prisma.Decimal | number }[] }) {
+  return round2(num(l.principal) - l.repayments.reduce((s, r) => s + num(r.amount), 0));
+}
+
+/** Amount deducted this period: the instalment (capped by the balance), or the whole balance when the employee leaves (final settlement). */
+export function loanDue(remaining: number, installment: number, leavingThisPeriod: boolean) {
+  if (remaining <= 0) return 0;
+  return round2(leavingThisPeriod ? remaining : Math.min(installment, remaining));
+}
+
 interface AnomalyIn { type: string; severity: string; message: string; employeeId?: string; details?: unknown }
 
 /** Calculate a whole period. Only APPROVED variables are read. Employees without a valid contract are blocked & reported. */
@@ -128,6 +177,15 @@ export async function calculatePeriod(db: TenantDb, periodId: string, by: string
   const activeBrackets = brackets.filter((b) => b.effectiveFrom.getTime() === latestFrom);
   const itsMethod = await getSetting<ItsMethod>(db, 'payroll.itsMethod', 'PROGRESSIVE');
   const rubrics = new Map((await db.payrollRubric.findMany({ where: { active: true } })).map((r) => [r.code, r]));
+  await carryOverVariables(db, periodId);
+  const bases = new Map((await db.payrollBase.findMany({ where: { active: true } })).map((b) => [b.code, b.rubricCodes]));
+  const templates = new Map((await db.payrollTemplate.findMany({ where: { active: true }, include: { lines: true } })).map((t) => [t.id, t.lines]));
+  const loansByEmp = new Map<string, { id: string; rubricCode: string; label: string; installment: number; remaining: number; suspended: boolean }[]>();
+  for (const l of await db.employeeLoan.findMany({ where: { status: { in: ['ACTIVE', 'SUSPENDED'] }, startDate: { lte: end } }, include: { repayments: true } })) {
+    const arr = loansByEmp.get(l.employeeId) ?? [];
+    arr.push({ id: l.id, rubricCode: l.rubricCode, label: l.label, installment: num(l.installment), remaining: loanRemaining(l), suspended: l.status === 'SUSPENDED' });
+    loansByEmp.set(l.employeeId, arr);
+  }
   const companyFilter = period.companyId ? { companyId: period.companyId } : {};
   // Payroll population: employed at any time during the period
   const employees = await db.employee.findMany({ where: { deletedAt: null, hireDate: { lte: end }, OR: [{ exitDate: null }, { exitDate: { gte: start } }], ...companyFilter }, orderBy: { matricule: 'asc' } });
@@ -149,9 +207,14 @@ export async function calculatePeriod(db: TenantDb, periodId: string, by: string
     for (const a of contract.amendments) if (a.newSalary !== null && a.effectiveDate <= end) monthly = num(a.newSalary);
     const fixed = (await db.employeeFixedElement.findMany({ where: { employeeId: e.id, startDate: { lte: end }, OR: [{ endDate: null }, { endDate: { gte: start } }] } })).map((f) => ({ rubricCode: f.rubricCode, amount: num(f.amount) }));
     const variables = (await db.payrollVariable.findMany({ where: { periodId, employeeId: e.id, status: 'APPROVED' } })).map((v) => ({ id: v.id, rubricCode: v.rubricCode, quantity: v.quantity === null ? null : num(v.quantity), amount: v.amount === null ? null : num(v.amount), source: v.source }));
+    const fixedCodes = new Set(fixed.map((f) => f.rubricCode));
+    const templateLines = (e.payrollTemplateId ? templates.get(e.payrollTemplateId) ?? [] : []).filter((l) => !fixedCodes.has(l.rubricCode)).map((l) => ({ rubricCode: l.rubricCode, quantity: l.quantity === null ? null : num(l.quantity), amount: l.amount === null ? null : num(l.amount) }));
+    const leaving = !!e.exitDate && e.exitDate >= start && e.exitDate <= end;
+    // suspended loans are skipped, except at the final settlement where the whole balance is recovered
+    const loans = (loansByEmp.get(e.id) ?? []).filter((l) => !l.suspended || leaving).map((l) => ({ id: l.id, rubricCode: l.rubricCode, label: l.label, amount: loanDue(l.remaining, l.installment, leaving) })).filter((l) => l.amount > 0);
     let r: CalcResult;
     try {
-      r = computePayslip({ employeeId: e.id, contractId: contract.id, monthlySalary: monthly, coveredDays: covered, periodDays, fixed, variables, rubrics, params, brackets: activeBrackets, itsMethod });
+      r = computePayslip({ employeeId: e.id, contractId: contract.id, monthlySalary: monthly, coveredDays: covered, periodDays, fixed, variables, rubrics, params, brackets: activeBrackets, itsMethod, templateLines, loans, bases });
     } catch (err) {
       anomalies.push({ type: 'CALCULATION_ERROR', severity: 'CRITICAL', employeeId: e.id, message: `${e.matricule}: ${(err as Error).message}` });
       continue;

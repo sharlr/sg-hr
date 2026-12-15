@@ -201,7 +201,7 @@ export class QualificationService {
     const [total, data, sums] = await Promise.all([
       ctx.db.overtime.count({ where }),
       ctx.db.overtime.findMany({ where, orderBy: { date: 'desc' }, skip: (page - 1) * 50, take: 50, include: { employee: { select: { id: true, matricule: true, lastName: true, firstName: true } } } }),
-      ctx.db.overtime.groupBy({ by: ['status'], where, _sum: { excessMinutes: true, validatedMinutes: true, dayMinutes: true, nightMinutes: true, restDayMinutes: true, holidayMinutes: true }, _count: true }),
+      ctx.db.overtime.groupBy({ by: ['status'], where, _sum: { excessMinutes: true, validatedMinutes: true, dayMinutes: true, nightMinutes: true, restDayMinutes: true, holidayMinutes: true, tier1Minutes: true, tier2Minutes: true }, _count: true }),
     ]);
     return serialize({ total, page, pageSize: 50, data, sums }, DATE_ONLY);
   }
@@ -233,10 +233,12 @@ export async function transmitToPayroll(db: TenantDb, periodId: string, by: stri
   const vars: Prisma.PayrollVariableCreateManyInput[] = [];
   for (const a of absences) {
     vars.push({ periodId, employeeId: a.employeeId, rubricCode: a.absenceType?.payrollRubricCode || 'ABS_NP', quantity: num(a.hours), source: 'ABSENCE', sourceRef: a.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `ABS:${a.id}`, createdBy: by });
+    // absence types configured with an allowance (e.g. sickness) trigger it on the same hours
+    if (a.absenceType?.indemnityRubricCode) vars.push({ periodId, employeeId: a.employeeId, rubricCode: a.absenceType.indemnityRubricCode, quantity: num(a.hours), source: 'ABSENCE', sourceRef: a.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `IND:${a.id}`, createdBy: by });
   }
   for (const o of overtime) {
     const ratio = o.excessMinutes ? (o.validatedMinutes ?? o.excessMinutes) / o.excessMinutes : 0;
-    const buckets: [string, number][] = [['HS_JOUR', o.dayMinutes], ['HS_NUIT', o.nightMinutes], ['HS_REPOS', o.restDayMinutes], ['HS_FERIE', o.holidayMinutes]];
+    const buckets: [string, number][] = [['HS_25', o.tier1Minutes], ['HS_50', o.tier2Minutes], ['HS_JOUR', o.dayMinutes], ['HS_NUIT', o.nightMinutes], ['HS_REPOS', o.restDayMinutes], ['HS_FERIE', o.holidayMinutes]];
     for (const [code, mins] of buckets) {
       const hours = round2((mins * ratio) / 60);
       if (hours > 0) vars.push({ periodId, employeeId: o.employeeId, rubricCode: code, quantity: hours, source: 'OVERTIME', sourceRef: o.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `OT:${o.id}:${code}`, createdBy: by });

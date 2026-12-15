@@ -22,12 +22,23 @@ function Board() {
   const [rep, setRep] = useState<any>(null);
   const [repTimes, setRepTimes] = useState<any>(null);
   const now = () => new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Djibouti', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
-  const submitEv = async () => { try { await api.post('attendance/events', ev); toast.push(t('c.saved')); setEv(null); reload(); } catch (e) { toast.error(e); } };
+  const base = (r: any) => ({ employeeId: r.employee.id, assignmentId: r.id, date: r.date, _who: `${r.employee.lastName} ${r.startLocal}–${r.endLocal}`, _start: r.startLocal, _end: r.endLocal });
+  const submitEv = async () => {
+    const { _who, _start, _end, arrive, ...body } = ev;
+    try {
+      // overtime = real arrival (if earlier than planned) and real departure (later than planned)
+      if (body.type === 'OVERTIME') {
+        if (arrive && arrive !== _start) await api.post('attendance/events', { ...body, type: 'ARRIVAL', time: arrive });
+        await api.post('attendance/events', { ...body, type: 'DEPARTURE' });
+      } else await api.post('attendance/events', body);
+      toast.push(t('c.saved')); setEv(null); reload();
+    } catch (e) { toast.error(e); }
+  };
   const submitRep = async () => { try { await api.post('attendance/replacements', rep); toast.push(t('c.saved')); setRep(null); reload(); } catch (e) { toast.error(e); } };
   const rows = (data?.rows ?? []).filter((r: any) => !filter || (filter === 'NC' ? !r.events.length : filter === 'LATE' ? r.comparison.lateMinutes > 0 : filter === 'ABS' ? r.comparison.absent : filter === 'REP' ? r.replacements.length : true));
   return (
     <div className="space-y-4">
-      <p className="rounded-md border border-navy-100 bg-white px-3 py-2 text-xs text-navy">ℹ {t('p.att.factsOnly')}</p>
+      <p className="rounded-md border border-navy-100 bg-white px-3 py-2 text-xs text-navy">ℹ {data?.kpi?.presume ? t('p.att.presumeInfo') : t('p.att.factsOnly')}</p>
       <Card><div className="flex flex-wrap items-end gap-3">
         <Field label={t('f.date')}><Input type="date" value={date} onChange={(e) => setDate(e.target.value)} /></Field>
         <div className="w-80"><Field label={t('f.siteId')}><RefSelect resource="sites" value={siteId} onChange={(v) => setSiteId(v ?? '')} placeholder={t('c.all')} /></Field></div>
@@ -36,22 +47,30 @@ function Board() {
       </div></Card>
       {loading && !data ? <Loading /> : error ? <ErrorState error={error} onRetry={reload} /> : data && <>
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-          <Kpi label={t('e.PLANNED')} value={data.kpi.planned} /><Kpi label={t('k.controlled')} value={data.kpi.controlled} /><Kpi label={t('e.ARRIVAL')} value={data.kpi.present} />
+          <Kpi label={t('e.PLANNED')} value={data.kpi.planned} /><Kpi label={t('k.controlled')} value={data.kpi.controlled} /><Kpi label={t('p.att.present')} value={data.kpi.present} />
           <Kpi label={t('p.att.late')} value={data.kpi.late} tone={data.kpi.late ? 'warn' : undefined} /><Kpi label={t('k.absences')} value={data.kpi.absent} tone={data.kpi.absent ? 'warn' : undefined} />
-          <Kpi label={t('e.EVACUATION')} value={data.kpi.evacuated} /><Kpi label={t('e.REPLACEMENT')} value={data.kpi.replaced} /><Kpi label={t('p.att.notControlled')} value={data.kpi.notControlled} tone={data.kpi.notControlled ? 'crit' : undefined} />
+          <Kpi label={t('e.EVACUATION')} value={data.kpi.evacuated} /><Kpi label={t('e.REPLACEMENT')} value={data.kpi.replaced} /><Kpi label={data.kpi.presume ? t('p.att.noException') : t('p.att.notControlled')} value={data.kpi.notControlled} tone={!data.kpi.presume && data.kpi.notControlled ? 'crit' : undefined} />
         </div>
         <Card pad={false} title={`${t('nav.attendance')} — ${rows.length}`}>{!rows.length ? <Empty /> : <DataTable dense rows={rows} cols={[
           { key: 'p', label: t('f.postId'), render: (r: any) => <span className="text-xs"><b>{r.post?.code}</b><br />{r.post?.site?.name}</span> },
           { key: 'e', label: t('c.employee'), render: (r: any) => <span>{r.employee.matricule} {r.employee.lastName} {r.employee.firstName}</span> },
           { key: 'pl', label: t('p.att.planned'), render: (r: any) => `${r.startLocal}–${r.endLocal}` },
-          { key: 'ac', label: t('p.att.actual'), render: (r: any) => r.comparison.absent ? <Badge tone="crit">{t('e.ABSENCE_OBSERVED')}</Badge> : r.comparison.arrival ? `${r.comparison.arrival}–${r.comparison.departure ?? '…'}` : <span className="text-slate-400">—</span> },
+          { key: 'ac', label: t('p.att.actual'), render: (r: any) => r.comparison.absent ? <Badge tone="crit">{t('e.ABSENCE_OBSERVED')}</Badge> : r.comparison.presumedArrival && (r.comparison.presumedDeparture || !r.comparison.departure) ? <Badge tone="ok">{t('p.att.presumed')}</Badge> : r.comparison.arrival ? `${r.comparison.arrival}–${r.comparison.departure ?? '…'}` : <span className="text-slate-400">{t('p.att.upcoming')}</span> },
           { key: 'dv', label: '±', render: (r: any) => <span className="text-xs">{r.comparison.lateMinutes > 0 && <Badge tone="warn">+{r.comparison.lateMinutes} min</Badge>} {r.comparison.earlyMinutes > 0 && <Badge tone="warn">-{r.comparison.earlyMinutes} min</Badge>} {r.comparison.evacuated && <Badge tone="crit">{t('e.EVACUATION')}{r.comparison.evacuationEnd ? ` ${r.comparison.evacuationEnd}` : ' ?'}</Badge>}</span> },
           { key: 'rp', label: t('p.att.replacement'), render: (r: any) => r.replacements.map((x: any) => <span key={x.id} className="block text-xs">{x.replacementEmployee.lastName} {x.startLocal ?? '?'}–{x.endLocal ?? '?'} {(!x.startLocal || !x.endLocal) && can('attendance.create') && <button className="text-teal-700 underline" onClick={() => setRepTimes({ id: x.id, start: x.startLocal ?? '', end: x.endLocal ?? '' })}>⏱</button>}</span>) },
           { key: 'n', label: '#', render: (r: any) => <span className="text-xs text-slate-500">{r.events.length}</span> },
           { key: 'a', label: t('c.actions'), render: (r: any) => can('attendance.create') && <div className="flex flex-wrap gap-1">
-            {!r.comparison.arrival && !r.comparison.absent && <Button size="sm" variant="teal" onClick={() => api.post('attendance/events', { employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'ARRIVAL', time: now() }).then(reload).catch(toast.error)}>{t('e.ARRIVAL')}</Button>}
-            {r.comparison.arrival && !r.comparison.departure && <Button size="sm" onClick={() => api.post('attendance/events', { employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'DEPARTURE', time: now() }).then(reload).catch(toast.error)}>{t('e.DEPARTURE')}</Button>}
-            <Button size="sm" variant="ghost" onClick={() => setEv({ employeeId: r.employee.id, assignmentId: r.id, date: r.date, type: 'LATE_ARRIVAL', time: now(), _who: `${r.employee.lastName} ${r.startLocal}–${r.endLocal}` })}>…</Button>
+            {data.kpi.presume ? <>
+              {/* presumed presence: only exceptions are recorded, with the real time (pre-filled with the planned time, not the click time) */}
+              {!r.comparison.absent && <Button size="sm" variant="ghost" onClick={() => setEv({ ...base(r), type: 'LATE_ARRIVAL', time: r.startLocal })}>{t('p.att.btnLate')}</Button>}
+              {!r.comparison.absent && <Button size="sm" variant="ghost" onClick={() => setEv({ ...base(r), type: 'ABSENCE_OBSERVED' })}>{t('p.att.btnAbsent')}</Button>}
+              {!r.comparison.absent && <Button size="sm" variant="ghost" onClick={() => setEv({ ...base(r), type: 'EVACUATION', time: now(), endTime: now() })}>{t('e.EVACUATION')}</Button>}
+              {!r.comparison.absent && <Button size="sm" variant="ghost" onClick={() => setEv({ ...base(r), type: 'OVERTIME', arrive: r.startLocal, time: r.endLocal })}>{t('p.att.btnOvertime')}</Button>}
+            </> : <>
+              {!r.comparison.arrival && !r.comparison.absent && <Button size="sm" variant="teal" onClick={() => setEv({ ...base(r), type: 'ARRIVAL', time: r.startLocal })}>{t('e.ARRIVAL')}</Button>}
+              {r.comparison.arrival && !r.comparison.departure && <Button size="sm" onClick={() => setEv({ ...base(r), type: 'DEPARTURE', time: r.endLocal })}>{t('e.DEPARTURE')}</Button>}
+              <Button size="sm" variant="ghost" onClick={() => setEv({ ...base(r), type: 'LATE_ARRIVAL', time: r.startLocal })}>…</Button>
+            </>}
             {r.comparison.absent && !r.replacements.length && <Button size="sm" variant="ghost" onClick={() => setRep({ assignmentId: r.id, _who: r.employee.lastName })}>{t('p.att.replace')}</Button>}
             {!r.comparison.absent && !r.comparison.arrival && <Button size="sm" variant="ghost" onClick={() => setRep({ assignmentId: r.id, _who: r.employee.lastName })}>{t('p.att.replace')}</Button>}
           </div> },
@@ -60,8 +79,10 @@ function Board() {
       </>}
       <Drawer open={!!ev} onClose={() => setEv(null)} title={`${t('p.att.record')} — ${ev?._who ?? ''}`} footer={<><Button onClick={() => setEv(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={submitEv}>{t('c.save')}</Button></>}>
         {ev && <div className="space-y-3">
-          <Field label={t('f.type')} required><Select value={ev.type} onChange={(e) => setEv({ ...ev, type: e.target.value })} options={TYPES.map((x) => ({ value: x, label: t(`e.${x}`) }))} /></Field>
-          {ev.type !== 'ABSENCE_OBSERVED' && <Field label={ev.type === 'EVACUATION' ? 'Heure de constat / Observed at' : t('c.time')}><Input type="time" value={ev.time ?? ''} onChange={(e) => setEv({ ...ev, time: e.target.value })} /></Field>}
+          <p className="text-xs text-slate-500">{t('p.att.planned')} : {ev._start}–{ev._end}</p>
+          <Field label={t('f.type')} required><Select value={ev.type} onChange={(e) => setEv({ ...ev, type: e.target.value })} options={[...TYPES, 'OVERTIME'].map((x) => ({ value: x, label: x === 'OVERTIME' ? t('p.att.btnOvertime') : t(`e.${x}`) }))} /></Field>
+          {ev.type === 'OVERTIME' && <Field label={t('p.att.realArrival')} hint={t('p.att.realArrivalHint')}><Input type="time" value={ev.arrive ?? ''} onChange={(e) => setEv({ ...ev, arrive: e.target.value })} /></Field>}
+          {ev.type !== 'ABSENCE_OBSERVED' && <Field label={ev.type === 'EVACUATION' ? t('p.att.evacObserved') : ev.type === 'OVERTIME' || ev.type === 'DEPARTURE' ? t('p.att.realDeparture') : ev.type === 'LATE_ARRIVAL' || ev.type === 'ARRIVAL' ? t('p.att.realArrival') : t('c.time')}><Input type="time" value={ev.time ?? ''} onChange={(e) => setEv({ ...ev, time: e.target.value })} /></Field>}
           {ev.type === 'EVACUATION' && <Field label={t('c.endTime')} hint="Heure de départ effectif / actual leave time"><Input type="time" value={ev.endTime ?? ''} onChange={(e) => setEv({ ...ev, endTime: e.target.value || undefined })} /></Field>}
           <Field label={t('f.notes')}><Textarea value={ev.notes ?? ''} onChange={(e) => setEv({ ...ev, notes: e.target.value })} /></Field>
           {ev.type === 'ABSENCE_OBSERVED' && <p className="text-xs text-slate-500">{t('p.att.origShiftKept')}</p>}

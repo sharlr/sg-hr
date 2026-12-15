@@ -49,20 +49,48 @@ function Requests() {
     </Card>
   );
 }
+function Balances() {
+  const { t, fmt } = useI18n();
+  const { can } = useSession();
+  const toast = useToast();
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [q, setQ] = useState('');
+  const { data, loading, error, reload } = useFetch<any>('leave/summary', { year, q });
+  const n = (v: number) => fmt.num(v, 1);
+  const setPerMonth = async (id: string, v: string) => { try { await api.patch(`employees/${id}`, { leaveDaysPerMonth: v === '' ? null : Number(v) }); toast.push(t('c.saved')); reload(); } catch (e) { toast.error(e); } };
+  return <Card pad={false} title={`${t('p.leave.balances')}${data?.leaveType ? ' — ' + data.leaveType.name : ''}`} actions={<>
+    <Input aria-label={t('c.search')} placeholder={t('c.search')} value={q} onChange={(e) => setQ(e.target.value)} className="w-48" />
+    <Input aria-label={t('f.year')} type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} className="w-24" />
+  </>}>
+    <p className="border-b px-3 py-2 text-xs text-slate-600">ℹ {t('p.leave.balancesHelp')}</p>
+    {loading && !data ? <Loading /> : error ? <ErrorState error={error} onRetry={reload} /> : !data?.rows.length ? <Empty /> : <div className="overflow-x-auto"><table className="min-w-full text-sm">
+      <thead className="bg-pale/70 text-xs text-slate-600"><tr>
+        <th rowSpan={2} className="px-2 py-1 text-start">{t('c.employee')}</th><th rowSpan={2} className="px-2 py-1 text-end">{t('f.leaveDaysPerMonth')}</th>
+        <th className="border-s px-2 py-1 text-center">{t('p.leave.reliquat')} {year - 2}</th><th colSpan={3} className="border-s px-2 py-1 text-center">{t('p.leave.prevYear')} {year - 1}</th><th colSpan={3} className="border-s px-2 py-1 text-center">{t('p.leave.curYear')} {year}</th><th rowSpan={2} className="border-s px-2 py-1 text-end">{t('p.leave.available')}</th></tr>
+        <tr><th className="border-s px-2 py-1 text-end">{t('p.leave.remaining')}</th>{[0, 1].flatMap((i) => [<th key={'a' + i} className="border-s px-2 py-1 text-end">{t('p.leave.earned')}</th>, <th key={'b' + i} className="px-2 py-1 text-end">{t('f.taken')}</th>, <th key={'c' + i} className="px-2 py-1 text-end">{t('p.leave.remaining')}</th>])}</tr></thead>
+      <tbody className="divide-y divide-slate-100">{data.rows.map((r: any) => <tr key={r.id}>
+        <td className="px-2 py-1"><span className="font-mono text-xs">{r.matricule}</span> {r.lastName} {r.firstName}</td>
+        <td className="px-2 py-1 text-end">{can('employees.update') ? <Input aria-label={t('f.leaveDaysPerMonth')} type="number" step="0.25" defaultValue={r.perMonth} onBlur={(e) => Number(e.target.value) !== r.perMonth && setPerMonth(r.id, e.target.value)} className="ms-auto w-20 text-end" /> : n(r.perMonth)}</td>
+        <td className="border-s px-2 py-1 text-end">{n(r.n2Remaining)}</td>
+        <td className="border-s px-2 py-1 text-end">{n(r.n1.earned)}</td><td className="px-2 py-1 text-end">{n(r.n1.taken)}</td><td className="px-2 py-1 text-end">{n(r.n1.remaining)}</td>
+        <td className="border-s px-2 py-1 text-end">{n(r.n.earned)}</td><td className="px-2 py-1 text-end">{n(r.n.taken)}</td><td className="px-2 py-1 text-end">{n(r.n.remaining)}</td>
+        <td className="border-s px-2 py-1 text-end font-semibold text-navy">{n(r.total)}</td></tr>)}</tbody>
+    </table></div>}
+  </Card>;
+}
 function Accrual() {
   const { t } = useI18n();
   const toast = useToast();
   const now = new Date();
   const [y, setY] = useState(now.getFullYear());
   const [m, setM] = useState(now.getMonth() + 1);
-  return <Card title="Acquisition & report / Accrual & carry-forward">
+  return <Card title={t('f.accrualPerMonth')}>
     <div className="flex flex-wrap items-end gap-3">
       <Field label={t('f.year')}><Input type="number" value={y} onChange={(e) => setY(Number(e.target.value))} className="w-28" /></Field>
       <Field label="Mois / Month"><Input type="number" min={1} max={12} value={m} onChange={(e) => setM(Number(e.target.value))} className="w-24" /></Field>
       <Button variant="primary" onClick={async () => { try { const r = await api.post('leave/accrue', { year: y, month: m }); toast.push(`${t('c.done')} (${r.updated})`); } catch (e) { toast.error(e); } }}>{t('f.accrualPerMonth')}</Button>
-      <Button onClick={async () => { try { const r = await api.post('leave/carry-forward', { fromYear: y }); toast.push(`${t('c.done')} (${r.updated})`); } catch (e) { toast.error(e); } }}>{t('f.carried')} {y} → {y + 1}</Button>
     </div>
-    <p className="mt-2 text-xs text-slate-500">Idempotent : chaque mois / année n&apos;est traité qu&apos;une fois (tracé).</p>
+    <p className="mt-2 text-xs text-slate-500">{t('p.leave.accrueHint')}</p>
   </Card>;
 }
 export default function Page() {
@@ -72,8 +100,8 @@ export default function Page() {
   return (
     <Guard perm="leave.view">
       <PageHeader title={t('nav.leave')} crumbs={[{ label: t('nav.g.hr') }, { label: t('nav.leave') }]} />
-      <Tabs tabs={[{ key: 'r', label: t('nav.leave') }, { key: 'b', label: t('f.entitled') }, { key: 'ty', label: t('f.leaveTypeId') }, ...(can('leave.validate') ? [{ key: 'acc', label: t('f.accrualPerMonth') }] : [])]} active={tab} onChange={setTab} />
-      {tab === 'r' && <Requests />}{tab === 'b' && <ResourceView name="leave-balances" title={t('f.entitled')} />}{tab === 'ty' && <ResourceView name="leave-types" title={t('f.leaveTypeId')} />}{tab === 'acc' && <Accrual />}
+      <Tabs tabs={[{ key: 'r', label: t('nav.leave') }, { key: 's', label: t('p.leave.balances') }, { key: 'b', label: t('f.entitled') }, { key: 'ty', label: t('f.leaveTypeId') }, ...(can('leave.validate') ? [{ key: 'acc', label: t('f.accrualPerMonth') }] : [])]} active={tab} onChange={setTab} />
+      {tab === 'r' && <Requests />}{tab === 's' && <Balances />}{tab === 'b' && <ResourceView name="leave-balances" title={t('f.entitled')} />}{tab === 'ty' && <ResourceView name="leave-types" title={t('f.leaveTypeId')} />}{tab === 'acc' && <Accrual />}
     </Guard>
   );
 }

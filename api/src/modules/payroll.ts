@@ -16,6 +16,8 @@ import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.servi
 import { JobsService } from '../jobs/jobs.service';
 import { getSetting, notifyRoles } from './shared';
 import { transmitToPayroll } from './qualification';
+import { carryOverVariables } from './payroll-engine';
+import { recordLoanRepayments, undoLoanRepayments } from './loans';
 
 const NewPeriod = z.object({ code: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), companyId: z.string().uuid().nullable().optional() });
 const ManualVar = z.object({ employeeId: z.string().uuid(), rubricCode: z.string().min(1), quantity: z.coerce.number().nullable().optional(), amount: z.coerce.number().nullable().optional(), source: z.enum(['MANUAL', 'ADJUSTMENT', 'ARREAR']).default('MANUAL'), forPeriodCode: z.string().regex(/^\d{4}-\d{2}$/).optional() });
@@ -51,6 +53,7 @@ export class PayrollService {
     const [y, m] = dto.code.split('-').map(Number);
     const start = new Date(Date.UTC(y, m - 1, 1)), end = new Date(Date.UTC(y, m, 0));
     const p = await ctx.db.payrollPeriod.create({ data: { code: dto.code, companyId: dto.companyId ?? null, startDate: start, endDate: end } });
+    await carryOverVariables(ctx.db, p.id);
     await this.audit.log(ctx, 'CREATE', 'payrollPeriod', p.id, null, dto);
     return serialize(p, DATE_ONLY);
   }
@@ -178,6 +181,7 @@ export class PayrollService {
     if (p.status !== 'APPROVED') throw new DomainError('INVALID_STATE', 'Only an approved period can be closed', 409);
     const slips = await ctx.db.payslip.aggregate({ where: { periodId }, _sum: { gross: true, net: true, employerContrib: true, incomeTax: true }, _count: true });
     await ctx.db.$transaction(async (tx) => {
+      await recordLoanRepayments(tx, periodId, p.endDate);
       await tx.payslip.updateMany({ where: { periodId }, data: { status: 'FINAL' } });
       await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: 'CLOSED', closedAt: new Date(), closedBy: ctx.user.name } });
       await tx.payrollPeriodEvent.create({ data: { periodId, action: 'CLOSE', by: ctx.user.name } });
@@ -195,6 +199,7 @@ export class PayrollService {
     if (p.status !== 'CLOSED' && p.status !== 'APPROVED') throw new DomainError('INVALID_STATE', 'Only an approved or closed period can be reopened', 409);
     await ctx.db.$transaction(async (tx) => {
       await tx.payrollPeriod.update({ where: { id: periodId }, data: { status: 'REOPENED' } });
+      await undoLoanRepayments(tx, periodId);
       await tx.payrollPeriodEvent.create({ data: { periodId, action: 'REOPEN', reason: dto.reason, by: ctx.user.name } });
       await tx.payslip.updateMany({ where: { periodId }, data: { status: 'DRAFT' } });
     });
@@ -221,7 +226,15 @@ export class PayrollService {
     this.salary(ctx);
     const s = await ctx.db.payslip.findFirst({ where: { id, employee: employeeScope(ctx.user) }, include: { lines: { orderBy: { order: 'asc' } }, employee: { include: { company: true, establishment: true, position: true, category: true } }, period: true, contract: { include: { contractType: true } } } });
     if (!s) throw notFound('Payslip');
-    return s;
+    return { ...s, cumuls: await this.cumuls(ctx, s.employeeId, s.period.startDate) };
+  }
+
+  /** Year-to-date payroll totals (cumuls de paie) of an employee: payslips of the same calendar year up to the given period. */
+  async cumuls(ctx: Ctx, employeeId: string, upTo: Date) {
+    const yearStart = new Date(Date.UTC(upTo.getUTCFullYear(), 0, 1));
+    const a = await ctx.db.payslip.aggregate({ where: { employeeId, period: { startDate: { gte: yearStart, lte: upTo } } }, _sum: { gross: true, socialBase: true, employeeContrib: true, employerContrib: true, taxableBase: true, incomeTax: true, otherDeductions: true, net: true, workedDays: true }, _count: true });
+    const z = (v: unknown) => round2(num(v));
+    return { year: upTo.getUTCFullYear(), months: a._count, gross: z(a._sum.gross), socialBase: z(a._sum.socialBase), employeeContrib: z(a._sum.employeeContrib), employerContrib: z(a._sum.employerContrib), taxableBase: z(a._sum.taxableBase), incomeTax: z(a._sum.incomeTax), otherDeductions: z(a._sum.otherDeductions), net: z(a._sum.net), workedDays: z(a._sum.workedDays) };
   }
 
   async payslipPdf(ctx: Ctx, id: string, res: Response) {
@@ -259,6 +272,13 @@ export class PayrollService {
     const tot: [string, unknown][] = [['Salaire brut', s.gross], ['Base CNSS', s.socialBase], ['Cotisations salariales', s.employeeContrib], ['Base imposable', s.taxableBase], ['Impôt (ITS)', s.incomeTax], ['Autres retenues', s.otherDeductions], ['Charges patronales', s.employerContrib]];
     tot.forEach(([k, v]) => { doc.fontSize(9).text(k, 320, y).text(`${fmt(v)} ${cur}`, 450, y, { width: 100, align: 'right' }); y += 14; });
     doc.rect(310, y + 4, 245, 24).fill('#21866C').fillColor('#fff').fontSize(12).text('NET À PAYER', 320, y + 10).text(`${fmt(s.net)} ${cur}`, 430, y + 10, { width: 120, align: 'right' });
+    const c = s.cumuls;
+    y += 40;
+    doc.fillColor('#142B4A').fontSize(9).text(`Cumuls ${c.year} (${c.months} mois)`, 40, y);
+    y += 14;
+    const cum: [string, unknown][] = [['Brut', c.gross], ['Base CNSS', c.socialBase], ['CNSS salariale', c.employeeContrib], ['Base imposable', c.taxableBase], ['ITS', c.incomeTax], ['Net', c.net], ['Jours', c.workedDays]];
+    doc.fillColor('#000').fontSize(8);
+    cum.forEach(([k, v], i) => { const x = 40 + (i % 4) * 130, yy = y + Math.floor(i / 4) * 14; doc.text(`${k} : ${fmt(v)}`, x, yy, { width: 125 }); });
     doc.fillColor('#888').fontSize(7).text('Document généré par Super Gestion - HR. Paramètres légaux configurables, à valider par un spécialiste de la paie à Djibouti.', 40, 780, { align: 'center', width: 515 });
     doc.end();
     await this.audit.log(ctx, 'DOWNLOAD', 'payslip', id);

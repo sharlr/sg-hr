@@ -1,7 +1,8 @@
 /** Unit tests for pure calculation services (no database). */
 import { Prisma, PayrollRubric } from '../generated/tenant';
-import { computePayslip, progressiveTax } from '../src/modules/payroll-engine';
-import { compare, nightMinutes } from '../src/modules/attendance';
+import { computePayslip, progressiveTax, loanDue, loanRemaining } from '../src/modules/payroll-engine';
+import { projectSchedule } from '../src/modules/loans';
+import { compare, nightMinutes, weeklyOvertimeSplit, mondayOf } from '../src/modules/attendance';
 import { localToUtc, utcToLocalHm, tzOffsetMinutes } from '../src/common/dates';
 
 const D = (n: number | null) => (n === null ? null : new Prisma.Decimal(n));
@@ -123,5 +124,52 @@ describe('ITS by slab amount', () => {
   it('the method switch selects the calculation', () => {
     expect(incomeTaxFor(40000, slabs, 'SLAB_AMOUNT')).toBe(1500);
     expect(incomeTaxFor(40000, slabs, 'PROGRESSIVE')).toBe(0);
+  });
+});
+
+describe('client feedback rules', () => {
+  it('weekly overtime: beyond 48 h, first 8 h at +25 %, the rest at +50 %', () => {
+    expect(weeklyOvertimeSplit(60 * 60)).toEqual({ excess: 720, tier1: 480, tier2: 240 });
+    expect(weeklyOvertimeSplit(50 * 60)).toEqual({ excess: 120, tier1: 120, tier2: 0 });
+    expect(weeklyOvertimeSplit(40 * 60)).toEqual({ excess: 0, tier1: 0, tier2: 0 });
+  });
+  it('weeks start on Monday', () => {
+    expect(mondayOf('2026-12-13').toISOString().slice(0, 10)).toBe('2026-12-07'); // Sunday
+    expect(mondayOf('2026-12-14').toISOString().slice(0, 10)).toBe('2026-12-14'); // Monday
+  });
+  it('loans: instalment capped by balance, full balance on departure', () => {
+    expect(loanRemaining({ principal: 100000, repayments: [{ amount: 30000 }, { amount: 25000 }] })).toBe(45000);
+    expect(loanDue(45000, 20000, false)).toBe(20000);
+    expect(loanDue(15000, 20000, false)).toBe(15000);
+    expect(loanDue(45000, 20000, true)).toBe(45000);
+    expect(loanDue(0, 20000, true)).toBe(0);
+  });
+  it('loan schedule rolls over the year end', () => {
+    const s = projectSchedule(50000, 20000, '2026-11');
+    expect(s.map((x) => [x.month, x.amount, x.balanceAfter])).toEqual([['2026-11', 20000, 30000], ['2026-12', 20000, 10000], ['2027-01', 10000, 0]]);
+  });
+  it('presumed presence: planned hours count as worked unless an exception is recorded', () => {
+    const a = { id: 'a', employeeId: 'e', date: new Date('2026-06-01T00:00:00Z'), startAt: localToUtc('2026-06-01', '06:00'), endAt: localToUtc('2026-06-01', '18:00'), status: 'PUBLISHED' };
+    const after = localToUtc('2026-06-01', '20:00');
+    const c = compare(a as never, [], false, 5, true, after);
+    expect(c.workedMinutes).toBe(720);
+    expect(c.presumedArrival && c.presumedDeparture).toBe(true);
+    const late = compare(a as never, [{ id: 'x', type: 'LATE_ARRIVAL', actualTime: localToUtc('2026-06-01', '07:00'), endTime: null, status: 'RECORDED' }] as never, false, 5, true, after);
+    expect(late.lateMinutes).toBe(60);
+    expect(late.workedMinutes).toBe(660);
+    const abs = compare(a as never, [{ id: 'y', type: 'ABSENCE_OBSERVED', actualTime: null, endTime: null, status: 'RECORDED' }] as never, false, 5, true, after);
+    expect(abs.workedMinutes).toBe(0);
+  });
+  it('payslip: template lines, percent of a calculation base and loan deduction', () => {
+    const rs = new Map(rubrics);
+    rs.set('PRIME_ANC', rub('PRIME_ANC', 'EARNING', { calcMethod: 'PERCENT_OF_BASE', multiplier: D(0.1) as Prisma.Decimal, baseCode: 'BASE_PRIMES' } as never));
+    rs.set('PRET', rub('PRET', 'DEDUCTION', { taxable: false, socialSubject: false }));
+    const r = computePayslip({ employeeId: 'e', contractId: 'c', monthlySalary: 100000, coveredDays: 30, periodDays: 30, fixed: [], variables: [{ id: 'v', rubricCode: 'PRIME_ANC', quantity: null, amount: null, source: 'MANUAL' }],
+      templateLines: [{ rubricCode: 'PRIME_TRANSPORT', amount: 5000, quantity: null }], loans: [{ id: 'l1', rubricCode: 'PRET', amount: 20000, label: 'Prêt auto' }],
+      bases: new Map([['BASE_PRIMES', ['SAL_BASE', 'PRIME_TRANSPORT']]]), rubrics: rs, params: params(), brackets });
+    expect(r.lines.find((l) => l.rubricCode === 'PRIME_TRANSPORT')?.source).toBe('TEMPLATE');
+    expect(r.lines.find((l) => l.rubricCode === 'PRIME_ANC')?.amount).toBe(10500);
+    expect(r.otherDeductions).toBe(20000);
+    expect(r.lines.find((l) => l.rubricCode === 'PRET')?.label).toBe('PRET — Prêt auto');
   });
 });

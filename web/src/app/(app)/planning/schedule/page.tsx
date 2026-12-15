@@ -1,6 +1,6 @@
 'use client';
-import { useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Copy, Plus, RefreshCw, Send } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { CalendarPlus, ChevronLeft, ChevronRight, Copy, Plus, Send, X } from 'lucide-react';
 import { useI18n } from '@/lib/i18n';
 import { api } from '@/lib/api';
 import { addDaysStr, todayStr, useFetch } from '@/lib/hooks';
@@ -50,10 +50,11 @@ export default function Schedule() {
     try {
       if (tool === 'copy') { const r = await api.post('planning/copy', { fromStart: range.from, fromEnd: range.to, toStart: tp.toStart, siteId: siteId || undefined }); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
       if (tool === 'publish') { const r = await api.post('planning/publish', { from: range.from, to: range.to, siteId: siteId || undefined }); toast.push(`${t('e.PUBLISHED')}: ${r.published}`); }
-      if (tool === 'cycle') { const r = await api.post('planning/generate-cycle', tp); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
+      if (tool === 'cycle') { const { mode, ...b } = tp; if (mode === 'fixed') delete b.cycleId; else { delete b.templateId; delete b.weekdays; } const r = await api.post('planning/generate-cycle', b); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
       setTool(null); setTp({}); reload();
     } catch (e) { toast.error(e); }
   };
+  const openNew = () => { setTool('cycle'); setTp({ mode: 'fixed', from: range.from, to: range.to, offset: 0, employeeIds: [], weekdays: [1, 2, 3, 4, 5, 6] }); };
   const chip = (a: any) => (
     <button key={a.id} onClick={() => setSel(a)} className="mb-1 block w-full rounded border-s-4 bg-white px-1.5 py-1 text-start text-[11px] shadow-card hover:ring-1 hover:ring-teal-600" style={{ borderInlineStartColor: a.template?.color ?? '#21866C' }}>
       <span className="font-medium text-navy">{a.employee.lastName} {a.employee.firstName[0]}.</span><br /><span className="text-slate-500">{a.startLocal}–{a.endLocal}</span>{a.status === 'PLANNED' && <span className="ms-1 text-amber-600">●</span>}
@@ -63,9 +64,10 @@ export default function Schedule() {
     <Guard perm="planning.view">
       <PageHeader title={t('nav.schedule')} crumbs={[{ label: t('nav.g.ops') }, { label: t('nav.schedule') }]} actions={can('planning.create') && <>
         <Button size="sm" icon={<Copy className="h-4 w-4" />} onClick={() => { setTool('copy'); setTp({ toStart: addDaysStr(range.from, days.length) }); }}>{t('p.plan.copy')}</Button>
-        <Button size="sm" icon={<RefreshCw className="h-4 w-4" />} onClick={() => { setTool('cycle'); setTp({ from: range.from, to: range.to, offset: 0, employeeIds: [] }); }}>{t('p.plan.cycle')}</Button>
+
         {can('planning.validate') && <Button size="sm" variant="teal" icon={<Send className="h-4 w-4" />} onClick={() => setTool('publish')}>{t('p.plan.publish')}</Button>}
-        <Button size="sm" variant="primary" icon={<Plus className="h-4 w-4" />} onClick={() => setForm({ date: anchor })}>{t('p.plan.addShift')}</Button>
+        <Button size="sm" icon={<Plus className="h-4 w-4" />} onClick={() => setForm({ date: anchor })}>{t('p.plan.addShift')}</Button>
+        <Button size="sm" variant="primary" icon={<CalendarPlus className="h-4 w-4" />} onClick={openNew}>{t('p.plan.new')}</Button>
       </>} />
       <Card className="mb-3"><div className="flex flex-wrap items-end gap-3">
         <Tabs tabs={[{ key: 'day', label: t('p.plan.day') }, { key: 'week', label: t('p.plan.week') }, { key: 'month', label: t('p.plan.month') }]} active={mode} onChange={(k) => setMode(k as never)} />
@@ -73,7 +75,7 @@ export default function Schedule() {
         <div className="w-72"><RefSelect resource="sites" value={siteId} onChange={(v) => setSiteId(v ?? '')} placeholder={`${t('f.siteId')} : ${t('c.all')}`} /></div>
         <span className="text-xs text-slate-500">{fmt.date(range.from)} → {fmt.date(range.to)} · {data?.length ?? 0} vacations · <span className="text-amber-600">●</span> {t('e.PLANNED')}</span>
       </div></Card>
-      {loading && !data ? <Loading /> : error ? <ErrorState error={error} onRetry={reload} /> : !data?.length ? <Card><Empty /></Card> : mode === 'week' ? (
+      {loading && !data ? <Loading /> : error ? <ErrorState error={error} onRetry={reload} /> : !data?.length ? <Card><Empty />{can('planning.create') && <div className="pb-4 text-center"><Button variant="primary" icon={<CalendarPlus className="h-4 w-4" />} onClick={openNew}>{t('p.plan.new')}</Button></div>}</Card> : mode === 'week' ? (
         <Card pad={false}><div className="overflow-x-auto"><table className="min-w-full table-fixed text-sm">
           <thead className="bg-pale/70 text-xs text-slate-600"><tr><th className="w-48 px-2 py-2 text-start">{t('f.postId')}</th>{days.map((d) => <th key={d} className={`px-1 py-2 text-start ${d === todayStr() ? 'text-teal-700' : ''}`}>{fmt.date(d)}</th>)}</tr></thead>
           <tbody className="divide-y divide-slate-100">{posts.slice(0, 80).map((p) => <tr key={p.id} className="align-top"><td className="px-2 py-1.5 text-xs"><p className="font-medium text-navy">{p.code}</p><p className="text-slate-500">{p.site?.name}</p></td>
@@ -108,18 +110,11 @@ export default function Schedule() {
         </div>}
       </Drawer>
 
-      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cycle' ? t('p.plan.cycle') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={runTool}>{t('c.run')}</Button></>}>
+      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cycle' ? t('p.plan.new') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={runTool}>{t('c.run')}</Button></>}>
         <div className="space-y-3 text-sm">
           {tool === 'copy' && <><p>{t('c.from')} {fmt.date(range.from)} → {fmt.date(range.to)}{siteId && ` · ${t('f.siteId')}`}</p><Field label="Vers / Target start"><Input type="date" value={tp.toStart ?? ''} onChange={(e) => setTp({ ...tp, toStart: e.target.value })} /></Field><p className="text-xs text-slate-500">Les conflits (chevauchement, congés, limites légales) sont ignorés et listés.</p></>}
           {tool === 'publish' && <p>{t('p.plan.publish')} : {fmt.date(range.from)} → {fmt.date(range.to)}. Les salariés concernés sont notifiés.</p>}
-          {tool === 'cycle' && <>
-            <Field label={t('f.cycleId')} required><RefSelect resource="rotation-cycles" value={tp.cycleId} onChange={(v) => setTp({ ...tp, cycleId: v })} /></Field>
-            <Field label={t('f.postId')}><RefSelect resource="posts" value={tp.postId} onChange={(v) => setTp({ ...tp, postId: v })} /></Field>
-            <Field label={`${t('c.employee')} (+)`}><RefSelect resource="employees" value={null} onChange={(v) => v && setTp({ ...tp, employeeIds: [...new Set([...(tp.employeeIds ?? []), v])] })} /></Field>
-            <p className="text-xs">{(tp.employeeIds ?? []).length} {t('c.selected')}</p>
-            <div className="grid grid-cols-2 gap-3"><Field label={t('c.from')}><Input type="date" value={tp.from} onChange={(e) => setTp({ ...tp, from: e.target.value })} /></Field><Field label={t('c.to')}><Input type="date" value={tp.to} onChange={(e) => setTp({ ...tp, to: e.target.value })} /></Field></div>
-            <Field label="Décalage / Offset"><Input type="number" value={tp.offset} onChange={(e) => setTp({ ...tp, offset: Number(e.target.value) })} /></Field>
-          </>}
+          {tool === 'cycle' && <NewPlanning tp={tp} setTp={setTp} />}
         </div>
       </Drawer>
       <div className="mt-4"><SwapList /></div>
@@ -134,4 +129,29 @@ function SwapList() {
   return <ResourceView name="shift-swaps" title={t('p.plan.swap')} hideFilters extraActions={(r, reload) => r.status === 'REQUESTED' && can('planning.validate') ? <>
     <Button size="sm" variant="ghost" onClick={() => api.post(`planning/swaps/${r.id}/decide`, { approve: true }).then(reload).catch(toast.error)}>✓</Button>
     <Button size="sm" variant="ghost" onClick={() => api.post(`planning/swaps/${r.id}/decide`, { approve: false }).then(reload).catch(toast.error)}>✗</Button></> : null} />;
+}
+
+const WD = ['p.plan.wd1', 'p.plan.wd2', 'p.plan.wd3', 'p.plan.wd4', 'p.plan.wd5', 'p.plan.wd6', 'p.plan.wd7'];
+function NewPlanning({ tp, setTp }: { tp: any; setTp: (v: any) => void }) {
+  const { t } = useI18n();
+  const [names, setNames] = useState<{ id: string; label: string }[]>([]);
+  const ids: string[] = tp.employeeIds ?? [];
+  useEffect(() => { if (ids.length) api.get<any[]>('r/employees/options', { ids: ids.join(',') }).then(setNames).catch(() => undefined); else setNames([]); }, [ids.join(',')]);
+  const fixed = tp.mode === 'fixed';
+  return <>
+    <p className="rounded-md bg-pale/70 p-2 text-xs text-navy">ℹ {t('p.plan.newHelp')}</p>
+    <Tabs tabs={[{ key: 'fixed', label: t('p.plan.modeFixed') }, { key: 'cycle', label: t('p.plan.modeCycle') }]} active={tp.mode} onChange={(k) => setTp({ ...tp, mode: k })} />
+    {fixed ? <>
+      <Field label={t('p.plan.shiftType')} required><RefSelect resource="shift-templates" value={tp.templateId} onChange={(v) => setTp({ ...tp, templateId: v })} /></Field>
+      <Field label={t('p.plan.workDays')}><div className="flex flex-wrap gap-2">{WD.map((k, i) => <Checkbox key={k} label={t(k)} checked={tp.weekdays.includes(i + 1)} onChange={(c: boolean) => setTp({ ...tp, weekdays: c ? [...tp.weekdays, i + 1] : tp.weekdays.filter((x: number) => x !== i + 1) })} />)}</div></Field>
+    </> : <>
+      <Field label={t('f.cycleId')} required><RefSelect resource="rotation-cycles" value={tp.cycleId} onChange={(v) => setTp({ ...tp, cycleId: v })} /></Field>
+      <Field label="Décalage / Offset"><Input type="number" value={tp.offset} onChange={(e) => setTp({ ...tp, offset: Number(e.target.value) })} /></Field>
+    </>}
+    <Field label={t('f.postId')}><RefSelect resource="posts" value={tp.postId} onChange={(v) => setTp({ ...tp, postId: v })} /></Field>
+    <Field label={t('p.plan.addAgents')} required><RefSelect resource="employees" value={null} onChange={(v) => v && setTp({ ...tp, employeeIds: [...new Set([...ids, v])] })} /></Field>
+    <div className="flex flex-wrap gap-1">{names.map((n) => <span key={n.id} className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-xs text-teal-800">{n.label}<button aria-label={t('c.delete')} onClick={() => setTp({ ...tp, employeeIds: ids.filter((x) => x !== n.id) })}><X className="h-3 w-3" /></button></span>)}</div>
+    <div className="grid grid-cols-2 gap-3"><Field label={t('c.from')}><Input type="date" value={tp.from} onChange={(e) => setTp({ ...tp, from: e.target.value })} /></Field><Field label={t('c.to')}><Input type="date" value={tp.to} onChange={(e) => setTp({ ...tp, to: e.target.value })} /></Field></div>
+    <p className="text-xs text-slate-500">{t('p.plan.newAfter')}</p>
+  </>;
 }

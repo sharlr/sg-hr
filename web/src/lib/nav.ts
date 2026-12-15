@@ -38,6 +38,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
   { group: 'nav.g.payroll', items: [
     { href: '/payroll/config', key: 'nav.payrollConfig', perm: 'payrollconfig.view', icon: Scale },
     { href: '/payroll/variables', key: 'nav.payrollVariables', perm: 'payroll.view', icon: Wallet },
+    { href: '/payroll/loans', key: 'nav.loans', perm: 'payroll.view', icon: Banknote },
     { href: '/imports', key: 'nav.imports', perm: 'imports.view', icon: FileSpreadsheet },
     { href: '/payroll/calculation', key: 'nav.payrollCalc', perm: 'payroll.view', icon: Receipt },
     { href: '/payroll/anomalies', key: 'nav.payrollAnomalies', perm: 'payroll.view', icon: ShieldAlert },

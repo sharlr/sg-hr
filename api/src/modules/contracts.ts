@@ -12,6 +12,8 @@ import { num, round2 } from '../common/num';
 import { RESOURCE_MAP } from '../resources/registry';
 import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
 import { findCoveringContract, getSetting, nextSequence, notifyRoles } from './shared';
+import { outstandingLoans } from './loans';
+import { leaveYears } from './leave-training';
 
 const Renew = z.object({ startDate: zDate.optional(), endDate: zDate.nullable().optional(), baseSalary: z.coerce.number().min(0).optional(), contractTypeId: z.string().uuid().optional(), notes: z.string().optional() });
 const Amend = z.object({ effectiveDate: zDate, description: z.string().min(2), newSalary: z.coerce.number().min(0).optional(), newEndDate: zDate.optional(), newJobTitle: z.string().optional() });
@@ -181,10 +183,13 @@ export class ContractsService {
     const daysPerMonth = await param('DAYS_PER_MONTH', 30);
     const daily = monthly / daysPerMonth;
     const indemnity = eligible.includes(dto.reason) && seniority >= minYears ? round2(daily * daysPerYear * seniority) : 0;
-    const bal = await ctx.db.leaveBalance.findMany({ where: { employeeId: emp.id, year: exit.getUTCFullYear(), leaveType: { code: 'CA' } } });
-    const remainingLeave = bal.reduce((s, b) => s + num(b.entitled) + num(b.carried) - num(b.taken), 0);
+    // paid-leave rights still usable at exit: current year + N-1 + N-2 carry-over
+    const ca = await ctx.db.leaveType.findUnique({ where: { code: 'CA' } });
+    const remainingLeave = ca ? (await leaveYears(ctx.db, emp.id, ca.id, exit.getUTCFullYear())).available : 0;
     const leaveComp = round2(Math.max(0, remainingLeave) * daily);
-    const detail = { monthlySalary: monthly, dailySalary: round2(daily), seniorityYears: seniority, indemnityDaysPerYear: daysPerYear, minYears, eligibleReasons: eligible, remainingLeaveDays: remainingLeave, contract: contract?.reference ?? null, rulesStatus: 'Parameters to be validated by a Djibouti labour-law specialist' };
+    // loans / advances / garnishments: the whole outstanding balance is deducted on the exit-month payslip (final settlement)
+    const loanBalance = await outstandingLoans(ctx.db, emp.id);
+    const detail = { loanBalance, loanRecovery: 'Reprise totale sur le bulletin du mois de sortie', monthlySalary: monthly, dailySalary: round2(daily), seniorityYears: seniority, indemnityDaysPerYear: daysPerYear, minYears, eligibleReasons: eligible, remainingLeaveDays: remainingLeave, contract: contract?.reference ?? null, rulesStatus: 'Parameters to be validated by a Djibouti labour-law specialist' };
     const dep = await ctx.db.departure.create({
       data: { employeeId: emp.id, reason: dto.reason, noticeDate: dto.noticeDate ? d(dto.noticeDate) : null, exitDate: exit, seniorityYears: seniority, indemnityAmount: indemnity, leaveCompensation: leaveComp, finalSettlement: round2(indemnity + leaveComp), calculationDetail: detail, notes: dto.notes },
     });

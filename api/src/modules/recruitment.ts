@@ -74,7 +74,7 @@ export class RecruitmentService {
   async pipeline(ctx: Ctx, requisitionId?: string) {
     const rows = await ctx.db.application.findMany({
       where: requisitionId ? { requisitionId } : {},
-      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
+      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true, education: true, languages: true, drivingLicense: true, availability: true, source: true, notes: true } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
       orderBy: { updatedAt: 'desc' },
       take: 500,
     });

@@ -1,7 +1,7 @@
 'use client';
 import { useParams } from 'next/navigation';
 import { useState } from 'react';
-import { ArrowRightLeft, FileText, Pencil, Upload } from 'lucide-react';
+import { ArrowRightLeft, Camera, FileText, Pencil, Upload, User } from 'lucide-react';
 import { api } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { useFetch, todayStr } from '@/lib/hooks';
@@ -26,6 +26,7 @@ export default function EmployeeProfile() {
   const [transfer, setTransfer] = useState<Emp | null>(null);
   const [upload, setUpload] = useState<{ file?: File; title: string; category: string; confidential: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [photoV, setPhotoV] = useState(0);
   if (loading && !data) return <Loading />;
   if (error) return <ErrorState error={error} onRetry={reload} />;
   const e = data.employee, o = data.org;
@@ -40,7 +41,7 @@ export default function EmployeeProfile() {
     setBusy(true);
     try {
       const body: Emp = {};
-      for (const k of ['lastName', 'firstName', 'gender', 'birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'email', 'phone', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId']) if (k in edit!) body[k] = edit![k];
+      for (const k of ['lastName', 'firstName', 'gender', 'birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'email', 'phone', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId', 'cnssNumber', 'bloodGroup', 'phone2', 'emergencyPhone', 'educationLevel', 'languages', 'drivingLicense', 'weaponPermitNumber', 'weaponPermitExpiry', 'leaveDaysPerMonth', 'payrollTemplateId']) if (k in edit!) body[k] = edit![k];
       await api.patch(`employees/${id}`, body);
       toast.push(t('c.saved')); setEdit(null); reload();
     } catch (err) { toast.error(err); } finally { setBusy(false); }
@@ -56,6 +57,13 @@ export default function EmployeeProfile() {
     setBusy(true);
     try { await api.upload('documents', fd); toast.push(t('c.saved')); setUpload(null); reload(); } catch (err) { toast.error(err); } finally { setBusy(false); }
   };
+  const uploadPhoto = async (f?: File) => {
+    if (!f) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(f.type)) return toast.push('PNG / JPG / WEBP', 'warn');
+    const fd = new FormData();
+    fd.append('file', f); fd.append('ownerType', 'EMPLOYEE'); fd.append('employeeId', id); fd.append('title', `Photo ${e.matricule}`); fd.append('category', 'PHOTO');
+    try { const doc = await api.upload<{ id: string }>('documents', fd); await api.patch(`employees/${id}`, { photoDocumentId: doc.id }); setPhotoV(Date.now()); toast.push(t('c.saved')); reload(); } catch (err) { toast.error(err); }
+  };
   return (
     <Guard perm="employees.view">
       <PageHeader title={`${e.lastName} ${e.firstName}`} subtitle={`${e.matricule} · ${o.position?.title ?? '—'} · ${o.establishment?.name ?? ''}`}
@@ -66,15 +74,22 @@ export default function EmployeeProfile() {
           {can('employees.update') && e.status !== 'EXITED' && <Button size="sm" icon={<ArrowRightLeft className="h-4 w-4" />} onClick={() => setTransfer({ effectiveDate: todayStr(), reason: '', establishmentId: e.establishmentId, departmentId: e.departmentId, positionId: e.positionId, companyId: e.companyId })}>{t('p.emp.transfer')}</Button>}
           {can('employees.update') && e.status !== 'EXITED' && <Button size="sm" variant="primary" icon={<Pencil className="h-4 w-4" />} onClick={() => setEdit({ ...e })}>{t('c.edit')}</Button>}
         </>} />
+      <div className="mb-3 flex items-center gap-3">
+        <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-full bg-pale ring-2 ring-white shadow-card">
+          {e.photoDocumentId ? <img src={`/api/employees/${id}/photo?v=${photoV || e.photoDocumentId}`} alt={t('f.photo')} className="h-full w-full object-cover" /> : <User className="m-5 h-10 w-10 text-slate-400" />}
+        </div>
+        {can('employees.update') && can('documents.create') && <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-navy hover:border-teal-600"><Camera className="h-3.5 w-3.5" />{t('p.emp.changePhoto')}<input type="file" accept="image/png,image/jpeg,image/webp" className="sr-only" onChange={(x) => uploadPhoto(x.target.files?.[0])} /></label>}
+      </div>
       <Tabs tabs={tabs} active={tab} onChange={setTab} />
       {tab === 'identity' && <Card><KV items={[
         [t('f.matricule'), <span className="font-mono">{e.matricule}</span>], [t('f.lastName'), e.lastName], [t('f.firstName'), e.firstName], [t('f.gender'), e.gender && t(`e.${e.gender}`)],
-        ...(can('employees.sensitive') ? [[t('f.birthDate'), fmt.date(e.birthDate)], [t('f.birthPlace'), e.birthPlace], [t('f.nationality'), e.nationality], [t('f.maritalStatus'), e.maritalStatus && t(`e.${e.maritalStatus}`)], [t('f.childrenCount'), e.childrenCount], [t('f.idDocType'), e.idDocType], [t('f.idDocNumber'), e.idDocNumber], [t('f.idDocExpiry'), fmt.date(e.idDocExpiry)], [t('f.bankName'), e.bankName], [t('f.bankAccount'), e.bankAccount], [t('f.address'), e.address], [t('f.emergencyContact'), e.emergencyContact]] as [string, React.ReactNode][] : [[t('f.idDocNumber'), <Badge>{t('c.noAccess')}</Badge>]] as [string, React.ReactNode][]),
-        [t('f.phone'), e.phone], [t('f.email'), e.email],
+        ...(can('employees.sensitive') ? [[t('f.birthDate'), fmt.date(e.birthDate)], [t('f.birthPlace'), e.birthPlace], [t('f.nationality'), e.nationality], [t('f.maritalStatus'), e.maritalStatus && t(`e.${e.maritalStatus}`)], [t('f.childrenCount'), e.childrenCount], [t('f.idDocType'), e.idDocType], [t('f.idDocNumber'), e.idDocNumber], [t('f.idDocExpiry'), fmt.date(e.idDocExpiry)], [t('f.bankName'), e.bankName], [t('f.bankAccount'), e.bankAccount], [t('f.address'), e.address], [t('f.emergencyContact'), e.emergencyContact], [t('f.emergencyPhone'), e.emergencyPhone], [t('f.cnssNumber'), e.cnssNumber], [t('f.bloodGroup'), e.bloodGroup]] as [string, React.ReactNode][] : [[t('f.idDocNumber'), <Badge>{t('c.noAccess')}</Badge>]] as [string, React.ReactNode][]),
+        [t('f.phone'), e.phone], [t('f.phone2'), e.phone2], [t('f.email'), e.email],
+        [t('f.educationLevel'), e.educationLevel], [t('f.languages'), e.languages], [t('f.drivingLicense'), e.drivingLicense], [t('f.weaponPermitNumber'), e.weaponPermitNumber], [t('f.weaponPermitExpiry'), fmt.date(e.weaponPermitExpiry)],
       ]} /></Card>}
       {tab === 'employment' && <Card><KV items={[
         [t('f.companyId'), o.company?.name], [t('f.establishmentId'), o.establishment?.name], [t('f.departmentId'), o.department?.name], [t('f.positionId'), o.position?.title], [t('f.categoryId'), o.category?.name],
-        [t('f.managerId'), o.manager ? `${o.manager.matricule} ${o.manager.lastName}` : '—'], [t('f.hireDate'), fmt.date(e.hireDate)], [t('f.exitDate'), fmt.date(e.exitDate)], [t('f.status'), <StatusBadge value={e.status} />],
+        [t('f.managerId'), o.manager ? `${o.manager.matricule} ${o.manager.lastName}` : '—'], [t('f.hireDate'), fmt.date(e.hireDate)], [t('f.leaveDaysPerMonth'), e.leaveDaysPerMonth ?? t('p.emp.leaveHint')], [t('f.exitDate'), fmt.date(e.exitDate)], [t('f.status'), <StatusBadge value={e.status} />],
         ...(can('salary.view') ? [[t('f.baseSalary'), fmt.money(e.baseSalary)]] as [string, React.ReactNode][] : []),
       ]} /></Card>}
       {tab === 'contracts' && <ResourceView name="contracts" fixed={{ employeeId: id }} title={t('tab.contracts')} hideFilters extraActions={(r) => <Button size="sm" variant="ghost" onClick={() => api.download(`contracts/${r.id}/pdf`)}>{t('c.print')}</Button>} />}
@@ -117,9 +132,9 @@ export default function EmployeeProfile() {
       </Drawer>
       <Drawer open={!!upload} onClose={() => setUpload(null)} title={t('c.upload')} footer={<><Button onClick={() => setUpload(null)}>{t('c.cancel')}</Button><Button variant="primary" loading={busy} disabled={!upload?.file} onClick={doUpload}>{t('c.upload')}</Button></>}>
         {upload && <div className="space-y-3">
-          <Field label={t('f.fileName')} required hint="PDF, PNG, JPG, DOCX, XLSX — 10 Mo"><input type="file" accept=".pdf,.png,.jpg,.jpeg,.docx,.xlsx,.txt" onChange={(x) => setUpload({ ...upload, file: x.target.files?.[0] })} className="text-sm" /></Field>
+          <Field label={t('f.fileName')} required hint="PDF, PNG, JPG, DOCX, XLSX — 10 Mo"><input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx,.txt" onChange={(x) => setUpload({ ...upload, file: x.target.files?.[0] })} className="text-sm" /></Field>
           <Field label={t('f.title')}><Input value={upload.title} onChange={(x) => setUpload({ ...upload, title: x.target.value })} /></Field>
-          <Field label={t('f.category')}><Select value={upload.category} onChange={(x) => setUpload({ ...upload, category: x.target.value })} options={['DOSSIER', 'IDENTITE', 'CONTRAT_SIGNE', 'DIPLOME', 'MEDICAL', 'DISCIPLINAIRE', 'AUTRE'].map((c) => ({ value: c, label: c }))} /></Field>
+          <Field label={t('f.category')}><Select value={upload.category} onChange={(x) => setUpload({ ...upload, category: x.target.value })} options={['DOSSIER', 'PHOTO', 'IDENTITE', 'CONTRAT_SIGNE', 'DIPLOME', 'MEDICAL', 'DISCIPLINAIRE', 'AUTRE'].map((c) => ({ value: c, label: c }))} /></Field>
           {can('employees.sensitive') && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={upload.confidential} onChange={(x) => setUpload({ ...upload, confidential: x.target.checked })} />🔒 Confidentiel / Confidential</label>}
         </div>}
       </Drawer>

@@ -22,6 +22,9 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     'attendance.lateToleranceMinutes': 5,
     'attendance.qualificationDelayDays': 3,
     'overtime.minimumMinutes': 15,
+    'overtime.weeklyThresholdHours': 48, // client rule: overtime computed per week (Mon–Sun) beyond 48 h
+    'overtime.tier1Hours': 8, // first 8 h beyond the threshold at OT_T1_RATE, the rest at OT_T2_RATE
+    'attendance.presumePresent': true, // planned hours count as worked unless the controller records an exception
     'leave.weekendDays': [5],
     'payroll.approvalSteps': ['PAYROLL_REVIEW', 'HR_REVIEW', 'FINAL_APPROVAL'],
     'payroll.segregationOfDuties': false,
@@ -52,7 +55,8 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     { code: 'CONGE_SS', name: 'Congé sans solde', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
     { code: 'EVAC_NP', name: 'Évacuation / départ anticipé non payé', justified: false, paid: false, payrollRubricCode: 'ABS_NP' },
     { code: 'MISE_A_PIED', name: 'Mise à pied disciplinaire', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
-  ] });
+    { code: 'MALADIE_IND', name: 'Maladie indemnisée (retenue + indemnité)', justified: true, paid: false, payrollRubricCode: 'ABS_NP', indemnityRubricCode: 'IND_MALADIE' },
+  ], skipDuplicates: true });
 
   await db.leaveType.createMany({ data: [
     { code: 'CA', name: 'Congé annuel', annualDays: 0, accrualPerMonth: 2.5, carryForwardMax: 10, paid: true },
@@ -73,6 +77,9 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     R('HS_NUIT', 'Heures supplémentaires nuit', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', parameterCode: 'OT_NIGHT_RATE', displayOrder: 41, accountingCode: '6614', source: 'HR' }),
     R('HS_REPOS', 'Heures supplémentaires repos', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', parameterCode: 'OT_REST_RATE', displayOrder: 42, accountingCode: '6614', source: 'HR' }),
     R('HS_FERIE', 'Heures supplémentaires jour férié', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', parameterCode: 'OT_HOLIDAY_RATE', displayOrder: 43, accountingCode: '6614', source: 'HR' }),
+    R('HS_25', 'Heures supplémentaires majorées 25 %', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', parameterCode: 'OT_T1_RATE', displayOrder: 44, accountingCode: '6614', source: 'HR' }),
+    R('HS_50', 'Heures supplémentaires majorées 50 %', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', parameterCode: 'OT_T2_RATE', displayOrder: 45, accountingCode: '6614', source: 'HR' }),
+    R('IND_MALADIE', 'Indemnité maladie (absence indemnisée)', 'EARNING', { calcMethod: 'QUANTITY_X_HOURLY', multiplier: 0.5, displayOrder: 51, accountingCode: '6611', source: 'HR' }),
     R('ABS_NP', 'Retenue absence non payée (heures)', 'EARNING', { sign: -1, calcMethod: 'QUANTITY_X_HOURLY', multiplier: 1, displayOrder: 50, accountingCode: '6611', source: 'HR' }),
     R('RAPPEL', 'Rappel de salaire', 'EARNING', { displayOrder: 60, accountingCode: '6611' }),
     R('REGUL', 'Régularisation', 'EARNING', { displayOrder: 61, accountingCode: '6611' }),
@@ -83,7 +90,14 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     R('AVANCE', 'Avance sur salaire', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 95, accountingCode: '425' }),
     R('PRET', 'Remboursement de prêt (échéance)', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 96, accountingCode: '425' }),
     R('RET_DIV', 'Retenue diverse', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 97, accountingCode: '425' }),
-  ] });
+    R('SAISIE', 'Saisie sur salaire', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 98, accountingCode: '427' }),
+  ], skipDuplicates: true });
+  await db.payrollBase.createMany({ data: [
+    { code: 'BASE', name: 'Salaire de base', rubricCodes: ['SAL_BASE'] },
+    { code: 'BASE_PRIMES', name: 'Salaire de base + primes fixes', rubricCodes: ['SAL_BASE', 'PRIME_PANIER', 'PRIME_ARME', 'PRIME_ANC'] },
+  ], skipDuplicates: true });
+  await db.payrollTemplate.create({ data: { code: 'AGENT', name: 'Agent de sécurité', description: 'Montants indicatifs — à ajuster', lines: { create: [{ rubricCode: 'PRIME_TRANSPORT', amount: 5000 }, { rubricCode: 'PRIME_PANIER', amount: 3000 }] } } });
+  await db.payrollTemplate.create({ data: { code: 'AGENT_ARME', name: 'Agent de sécurité armé', description: 'Montants indicatifs — à ajuster', lines: { create: [{ rubricCode: 'PRIME_TRANSPORT', amount: 5000 }, { rubricCode: 'PRIME_PANIER', amount: 3000 }, { rubricCode: 'PRIME_ARME', amount: 10000 }] } } });
 
   const from = d('2025-01-01');
   const P = (code: string, label: string, value: number, notes = 'Valeur indicative — À VALIDER par un spécialiste de la paie à Djibouti') => ({ code, label, value, effectiveFrom: from, validated: false, notes });
@@ -98,11 +112,13 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     P('OT_NIGHT_RATE', 'Majoration HS nuit', 1.5),
     P('OT_REST_RATE', 'Majoration HS repos hebdomadaire', 1.5),
     P('OT_HOLIDAY_RATE', 'Majoration HS jour férié', 2.0),
+    P('OT_T1_RATE', 'Majoration HS hebdomadaires : premières heures au-delà du seuil', 1.25, 'Règle client : au-delà de 48 h/semaine, les 8 premières heures à +25 %'),
+    P('OT_T2_RATE', 'Majoration HS hebdomadaires : heures suivantes', 1.5, 'Règle client : au-delà des 8 premières heures supplémentaires, +50 %'),
     P('INDEMNITY_DAYS_PER_YEAR', 'Indemnité de licenciement (jours/an)', 10),
     P('INDEMNITY_MIN_YEARS', 'Ancienneté minimale pour indemnité (ans)', 1),
     P('SALARY_VARIATION_THRESHOLD', 'Seuil contrôle variation net vs mois précédent', 0.2, 'Paramètre de contrôle'),
     P('UNUSUAL_ITEM_FACTOR', 'Seuil élément inhabituel (x salaire de base)', 0.5, 'Paramètre de contrôle'),
-  ] });
+  ], skipDuplicates: true });
   await db.taxBracket.createMany({ data: [
     { effectiveFrom: from, lowerBound: 0, upperBound: 30000, rate: 0.02 },
     { effectiveFrom: from, lowerBound: 30000, upperBound: 50000, rate: 0.15 },

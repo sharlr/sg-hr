@@ -26,6 +26,7 @@ import { ImportsController, ImportsService } from './modules/imports';
 import { ReportsController, ReportsService } from './modules/reports';
 import { AdminService, DocumentsService, GpsController, incidentHooks, PlatformModuleController } from './modules/platform';
 import { JobsService } from './jobs/jobs.service';
+import { LoansController, LoansService } from './modules/loans';
 
 RESOURCE_MAP.get('incidents')!.hooks = incidentHooks();
 
@@ -33,12 +34,12 @@ RESOURCE_MAP.get('incidents')!.hooks = incidentHooks();
   imports: [JwtModule.register({ secret: config.jwtSecret, signOptions: { expiresIn: config.jwtTtl } })],
   controllers: [
     PlatformController, AuthController, ResourceController, EmployeesController, ContractsController, RecruitmentController, PlanningController,
-    AttendanceController, QualificationController, LeaveTrainingController, PayrollController, ImportsController, ReportsController, PlatformModuleController, GpsController,
+    AttendanceController, QualificationController, LeaveTrainingController, PayrollController, ImportsController, ReportsController, PlatformModuleController, GpsController, LoansController,
   ],
   providers: [
     ControlDb, TenantClients, ProvisioningService, BootstrapService, AuditService, ResourceService, JobsService,
     EmployeesService, ContractsService, RecruitmentService, PlanningService, AttendanceService, QualificationService, LeaveService, TrainingService,
-    PayrollService, ImportsService, ReportsService, DocumentsService, AdminService,
+    PayrollService, ImportsService, ReportsService, DocumentsService, AdminService, LoansService,
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],

@@ -31,24 +31,35 @@ function resolveTime(date: string, hhmm: string, a?: ScheduleAssignment | null):
 export interface Comparison {
   plannedMinutes: number; arrival?: Date; departure?: Date; lateMinutes: number; earlyMinutes: number;
   absent: boolean; evacuated: boolean; evacuationEnd?: Date; workedMinutes: number; deviationMinutes: number; replaced: boolean;
+  /** arrival / departure taken from the plan (no exception recorded by the controller) */
+  presumedArrival: boolean; presumedDeparture: boolean;
 }
 
-/** Plan vs actual for one theoretical shift. The shift itself is never modified. */
-export function compare(a: ScheduleAssignment, events: AttendanceEvent[], replaced: boolean, toleranceMin = 5): Comparison {
+/**
+ * Plan vs actual for one theoretical shift. The shift itself is never modified.
+ * presume=true (setting attendance.presumePresent): without an exception the agent is considered present for the planned hours —
+ * the controller only records late arrival, absence, evacuation or extra hours.
+ */
+export function compare(a: ScheduleAssignment, events: AttendanceEvent[], replaced: boolean, toleranceMin = 5, presume = false, now = new Date()): Comparison {
   const live = events.filter((e) => e.status !== 'SUPERSEDED' && e.status !== 'REJECTED');
   const plannedMinutes = minutesBetween(a.startAt, a.endAt);
   const arrivals = live.filter((e) => (e.type === 'ARRIVAL' || e.type === 'LATE_ARRIVAL') && e.actualTime).map((e) => e.actualTime!);
   const departures = live.filter((e) => e.type === 'DEPARTURE' && e.actualTime).map((e) => e.actualTime!);
   const evac = live.find((e) => e.type === 'EVACUATION');
   const absent = live.some((e) => e.type === 'ABSENCE_OBSERVED');
-  const arrival = arrivals.length ? new Date(Math.min(...arrivals.map((x) => x.getTime()))) : undefined;
+  let arrival = arrivals.length ? new Date(Math.min(...arrivals.map((x) => x.getTime()))) : undefined;
   let departure = departures.length ? new Date(Math.max(...departures.map((x) => x.getTime()))) : undefined;
   if (evac?.endTime && (!departure || evac.endTime < departure)) departure = evac.endTime;
+  let presumedArrival = false, presumedDeparture = false;
+  if (presume && !absent) {
+    if (!arrival && a.startAt <= now) { arrival = a.startAt; presumedArrival = true; }
+    if (!departure && arrival && a.endAt <= now) { departure = a.endAt; presumedDeparture = true; }
+  }
   const late = arrival ? minutesBetween(a.startAt, arrival) : 0;
   const early = departure ? minutesBetween(departure, a.endAt) : 0;
   const worked = arrival && departure ? minutesBetween(arrival, departure) : 0;
   return {
-    plannedMinutes, arrival, departure, absent, evacuated: !!evac, evacuationEnd: evac?.endTime ?? undefined, replaced,
+    plannedMinutes, arrival, departure, absent, evacuated: !!evac, evacuationEnd: evac?.endTime ?? undefined, replaced, presumedArrival, presumedDeparture,
     lateMinutes: late > toleranceMin ? late : 0, earlyMinutes: early > toleranceMin ? early : 0,
     workedMinutes: worked, deviationMinutes: worked - (absent ? 0 : plannedMinutes),
   };
@@ -87,6 +98,7 @@ export class AttendanceService {
 
   async day(ctx: Ctx, date: string, siteId?: string, postId?: string) {
     const tolerance = await getSetting(ctx.db, 'attendance.lateToleranceMinutes', 5);
+    const presume = await getSetting(ctx.db, 'attendance.presumePresent', true);
     const assigns = await ctx.db.scheduleAssignment.findMany({
       where: { date: d(date), status: { not: 'CANCELLED' }, employee: employeeScope(ctx.user), ...(postId ? { postId } : {}), ...(siteId ? { post: { siteId } } : {}) },
       include: {
@@ -96,7 +108,7 @@ export class AttendanceService {
       orderBy: [{ postId: 'asc' }, { startAt: 'asc' }],
     });
     const rows = assigns.map((a) => {
-      const cmp = compare(a, a.events, a.replacements.length > 0, tolerance);
+      const cmp = compare(a, a.events, a.replacements.length > 0, tolerance, presume);
       return {
         ...a, startLocal: utcToLocalHm(a.startAt), endLocal: utcToLocalHm(a.endAt),
         comparison: { ...cmp, arrival: cmp.arrival && utcToLocalHm(cmp.arrival), departure: cmp.departure && utcToLocalHm(cmp.departure), evacuationEnd: cmp.evacuationEnd && utcToLocalHm(cmp.evacuationEnd) },
@@ -106,7 +118,7 @@ export class AttendanceService {
     });
     const unplanned = await ctx.db.attendanceEvent.findMany({ where: { date: d(date), assignmentId: null, employee: employeeScope(ctx.user) }, include: { employee: { select: { matricule: true, lastName: true, firstName: true } } } });
     const kpi = {
-      planned: rows.length, controlled: rows.filter((r) => r.events.length > 0).length, present: rows.filter((r) => r.comparison.arrival).length,
+      presume, planned: rows.length, controlled: rows.filter((r) => r.events.length > 0).length, present: rows.filter((r) => r.comparison.arrival).length,
       late: rows.filter((r) => r.comparison.lateMinutes > 0).length, absent: rows.filter((r) => r.comparison.absent).length, evacuated: rows.filter((r) => r.comparison.evacuated).length,
       replaced: rows.filter((r) => r.replacements.length).length, notControlled: rows.filter((r) => !r.events.length).length,
     };
@@ -215,15 +227,17 @@ export class AttendanceService {
     const add = (type: string, date: Date, msg: string, employeeId?: string, assignmentId?: string, severity = 'WARNING', extra = '') =>
       found.push({ key: `${type}|${assignmentId ?? employeeId ?? ''}|${ymd(date)}${extra}`, type, date, employeeId, assignmentId, severity, message: msg });
     const staleDays = await getSetting(ctx.db, 'attendance.qualificationDelayDays', 3);
+    const presume = await getSetting(ctx.db, 'attendance.presumePresent', true);
     for (const a of assigns) {
       const live = a.events.filter((e) => e.status !== 'SUPERSEDED' && e.status !== 'REJECTED');
       const who = `${a.employee.matricule} ${a.employee.lastName}`;
-      if (!live.length && !a.absences.length) { add('NO_CONTROL', a.date, `${who}: planned shift without any control record`, a.employeeId, a.id); continue; }
+      // with presumed presence, a shift without any record is simply 'worked as planned'
+      if (!live.length && !a.absences.length) { if (presume) continue; add('NO_CONTROL', a.date, `${who}: planned shift without any control record`, a.employeeId, a.id); continue; }
       const hasArr = live.some((e) => e.type === 'ARRIVAL' || e.type === 'LATE_ARRIVAL');
       const hasDep = live.some((e) => e.type === 'DEPARTURE' || (e.type === 'EVACUATION' && e.endTime));
       const absent = live.some((e) => e.type === 'ABSENCE_OBSERVED');
-      if (hasArr && !hasDep && a.endAt < now) add('INCOMPLETE_CLOCKING', a.date, `${who}: arrival recorded without departure`, a.employeeId, a.id);
-      if (!hasArr && hasDep) add('INCOMPLETE_CLOCKING', a.date, `${who}: departure recorded without arrival`, a.employeeId, a.id);
+      if (!presume && hasArr && !hasDep && a.endAt < now) add('INCOMPLETE_CLOCKING', a.date, `${who}: arrival recorded without departure`, a.employeeId, a.id);
+      if (!presume && !hasArr && hasDep) add('INCOMPLETE_CLOCKING', a.date, `${who}: departure recorded without arrival`, a.employeeId, a.id);
       if (absent && hasArr) add('TIME_INCONSISTENCY', a.date, `${who}: absence and arrival both recorded on the same shift`, a.employeeId, a.id, 'CRITICAL');
       const cmp = compare(a, a.events, a.replacements.length > 0);
       if (cmp.arrival && cmp.departure && cmp.departure < cmp.arrival) add('TIME_INCONSISTENCY', a.date, `${who}: departure before arrival`, a.employeeId, a.id, 'CRITICAL', '|order');
@@ -264,48 +278,61 @@ export class AttendanceService {
   }
 }
 
+/** Monday (local calendar date) of the week containing the given YYYY-MM-DD. */
+export function mondayOf(date: string) {
+  const x = d(date);
+  return addDays(x, 1 - (x.getUTCDay() || 7));
+}
+
+/** Weekly overtime split (client rule): beyond the weekly threshold, the first tier1 minutes at +25 %, the rest at +50 %. */
+export function weeklyOvertimeSplit(actualMinutes: number, thresholdMinutes = 48 * 60, tier1Max = 8 * 60) {
+  const excess = Math.max(0, actualMinutes - thresholdMinutes);
+  const tier1 = Math.min(excess, tier1Max);
+  return { excess, tier1, tier2: excess - tier1 };
+}
+
+/**
+ * Overtime per employee and calendar week (Monday–Sunday): worked time (presumed presence + recorded exceptions + replacements)
+ * beyond overtime.weeklyThresholdHours (48 h). One record per employee-week (dedup W|employee|monday); validated records are never overwritten.
+ */
 export async function calculateOvertime(db: TenantDb, from: string, to: string, onDone?: (n: number) => Promise<void>) {
-  const rule = await db.workTimeRule.findFirst({ where: { active: true }, orderBy: { effectiveFrom: 'desc' } });
-  const threshold = await getSetting(db, 'overtime.minimumMinutes', 15);
-  const holidays = new Set((await db.publicHoliday.findMany({ where: { date: { gte: d(from), lte: d(to) } } })).map((h) => ymd(h.date)));
-  const events = await db.attendanceEvent.findMany({ where: { date: { gte: d(from), lte: d(to) }, status: { notIn: ['SUPERSEDED', 'REJECTED'] } } });
-  const assigns = await db.scheduleAssignment.findMany({ where: { date: { gte: d(from), lte: d(to) }, status: { not: 'CANCELLED' } }, include: { events: true, replacements: true } });
-  const byEmpDay = new Map<string, { employeeId: string; date: string; planned: number; intervals: [Date, Date][]; replacement: boolean; ownShift: boolean; assignmentId?: string }>();
-  const get = (employeeId: string, date: string) => {
-    const k = `${employeeId}|${date}`;
-    if (!byEmpDay.has(k)) byEmpDay.set(k, { employeeId, date, planned: 0, intervals: [], replacement: false, ownShift: false });
-    return byEmpDay.get(k)!;
+  const threshold = (await getSetting(db, 'overtime.weeklyThresholdHours', 48)) * 60;
+  const tier1Max = (await getSetting(db, 'overtime.tier1Hours', 8)) * 60;
+  const minimum = await getSetting(db, 'overtime.minimumMinutes', 15);
+  const presume = await getSetting(db, 'attendance.presumePresent', true);
+  const wFrom = mondayOf(from), wTo = addDays(mondayOf(to), 6);
+  const now = new Date();
+  const assigns = await db.scheduleAssignment.findMany({ where: { date: { gte: wFrom, lte: wTo }, status: { not: 'CANCELLED' } }, include: { events: true } });
+  const presences = await db.attendanceEvent.findMany({ where: { type: 'REPLACEMENT_PRESENCE', date: { gte: wFrom, lte: wTo }, actualTime: { not: null }, endTime: { not: null }, status: { notIn: ['SUPERSEDED', 'REJECTED'] } } });
+  const weeks = new Map<string, { employeeId: string; monday: Date; planned: number; actual: number; replacement: boolean; assignmentId?: string }>();
+  const get = (employeeId: string, date: Date) => {
+    const monday = mondayOf(ymd(date));
+    const k = `${employeeId}|${ymd(monday)}`;
+    if (!weeks.has(k)) weeks.set(k, { employeeId, monday, planned: 0, actual: 0, replacement: false });
+    return weeks.get(k)!;
   };
   for (const a of assigns) {
-    const g = get(a.employeeId, ymd(a.date));
+    const g = get(a.employeeId, a.date);
     g.planned += minutesBetween(a.startAt, a.endAt);
-    g.ownShift = true;
     g.assignmentId = g.assignmentId ?? a.id;
-    const c = compare(a, a.events, false);
-    if (c.arrival && c.departure && c.departure > c.arrival && !c.absent) g.intervals.push([c.arrival, c.departure]);
+    const c = compare(a, a.events, false, 5, presume, now);
+    if (c.arrival && c.departure && c.departure > c.arrival && !c.absent) g.actual += minutesBetween(c.arrival, c.departure);
   }
-  for (const e of events.filter((x) => x.type === 'REPLACEMENT_PRESENCE' && x.actualTime && x.endTime)) {
-    const g = get(e.employeeId, ymd(e.date));
-    g.intervals.push([e.actualTime!, e.endTime!]);
+  for (const e of presences) {
+    const g = get(e.employeeId, e.date);
+    g.actual += minutesBetween(e.actualTime!, e.endTime!);
     g.replacement = true;
   }
+  // legacy per-day records not yet submitted are replaced by the weekly calculation
+  await db.overtime.deleteMany({ where: { date: { gte: wFrom, lte: wTo }, status: 'CALCULATED', NOT: { dedupKey: { startsWith: 'W|' } } } });
   let n = 0;
-  for (const g of byEmpDay.values()) {
-    const actual = g.intervals.reduce((s, [a, b]) => s + minutesBetween(a, b), 0);
-    const excess = actual - g.planned;
-    if (excess < threshold) continue;
-    const night = g.intervals.reduce((s, [a, b]) => s + nightMinutes(a, b, rule?.nightStart, rule?.nightEnd), 0);
-    const nightShare = actual ? night / actual : 0;
-    const holiday = holidays.has(g.date);
-    const rest = !g.ownShift;
-    const split = { dayMinutes: 0, nightMinutes: 0, restDayMinutes: 0, holidayMinutes: 0 };
-    if (holiday) split.holidayMinutes = excess;
-    else if (rest) split.restDayMinutes = excess;
-    else { split.nightMinutes = Math.round(excess * nightShare); split.dayMinutes = excess - split.nightMinutes; }
-    const dedupKey = `${g.employeeId}|${g.date}`;
+  for (const g of weeks.values()) {
+    const dedupKey = `W|${g.employeeId}|${ymd(g.monday)}`;
     const existing = await db.overtime.findUnique({ where: { dedupKey } });
     if (existing && existing.status !== 'CALCULATED') continue; // never overwrite submitted / validated hours
-    const data = { employeeId: g.employeeId, date: d(g.date), assignmentId: g.assignmentId ?? null, plannedMinutes: g.planned, actualMinutes: actual, excessMinutes: excess, fromReplacement: g.replacement, ...split };
+    const { excess, tier1, tier2 } = weeklyOvertimeSplit(g.actual, threshold, tier1Max);
+    if (excess < minimum) { if (existing) await db.overtime.delete({ where: { dedupKey } }); continue; }
+    const data = { employeeId: g.employeeId, date: g.monday, assignmentId: g.assignmentId ?? null, plannedMinutes: g.planned, actualMinutes: g.actual, excessMinutes: excess, tier1Minutes: tier1, tier2Minutes: tier2, dayMinutes: 0, nightMinutes: 0, restDayMinutes: 0, holidayMinutes: 0, fromReplacement: g.replacement };
     if (existing) await db.overtime.update({ where: { dedupKey }, data });
     else await db.overtime.create({ data: { ...data, dedupKey } });
     n++;

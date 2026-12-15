@@ -23,6 +23,32 @@ export async function countLeaveDays(db: TenantDb, start: Date, end: Date) {
   return n;
 }
 
+/** Leave rights are kept per acquisition year; the current year and the two previous ones (N-2 carry-over) remain usable. */
+export async function leaveYears(db: TenantDb | Prisma.TransactionClient, employeeId: string, leaveTypeId: string, year: number) {
+  const bals = await db.leaveBalance.findMany({ where: { employeeId, leaveTypeId, year: { gte: year - 2, lte: year } }, orderBy: { year: 'asc' } });
+  const years = bals.map((b) => ({ id: b.id, year: b.year, remaining: round2(num(b.entitled) + num(b.carried) - num(b.taken)) }));
+  return { years, available: round2(years.reduce((s, y) => s + Math.max(0, y.remaining), 0)) };
+}
+
+/** Takes days from the oldest acquisition year first (N-2, then N-1, then N); returns the allocation per year. */
+export async function consumeLeave(tx: Prisma.TransactionClient, employeeId: string, leaveTypeId: string, year: number, days: number) {
+  const { years } = await leaveYears(tx, employeeId, leaveTypeId, year);
+  const allocation: Record<string, number> = {};
+  let left = days;
+  for (const y of years) {
+    if (left <= 0) break;
+    const take = round2(Math.min(left, Math.max(0, y.remaining)));
+    if (take <= 0) continue;
+    allocation[y.year] = take; left = round2(left - take);
+  }
+  if (left > 0) allocation[year] = round2((allocation[year] ?? 0) + left); // over-consumption lands on the current year
+  for (const [y, take] of Object.entries(allocation)) {
+    const b = await tx.leaveBalance.upsert({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year: Number(y) } }, update: {}, create: { employeeId, leaveTypeId, year: Number(y) } });
+    await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: round2(num(b.taken) + take) } });
+  }
+  return allocation;
+}
+
 @Injectable()
 export class LeaveService {
   constructor(private audit: AuditService) {}
@@ -47,8 +73,7 @@ export class LeaveService {
     const days = await countLeaveDays(ctx.db, s, e);
     if (days <= 0) throw new DomainError('VALIDATION_FAILED', 'No working day in the requested period', 400);
     if (num(type.annualDays) > 0 || num(type.accrualPerMonth) > 0) {
-      const b = await this.balance(ctx.db, dto.employeeId, type.id, s.getUTCFullYear());
-      const available = num(b.entitled) + num(b.carried) - num(b.taken);
+      const available = (await leaveYears(ctx.db, dto.employeeId, type.id, s.getUTCFullYear())).available;
       if (days > available) throw new DomainError('INSUFFICIENT_BALANCE', `Insufficient balance (${available} days available, ${days} requested)`, 409, { available, days });
     }
     const r = await ctx.db.leaveRequest.create({ data: { employeeId: dto.employeeId, leaveTypeId: type.id, startDate: s, endDate: e, days, reason: dto.reason, createdBy: ctx.user.name } });
@@ -69,8 +94,8 @@ export class LeaveService {
       await tx.leaveRequest.update({ where: { id }, data: { status: dto.approve ? 'APPROVED' : 'REJECTED', decidedBy: ctx.user.name, decidedAt: new Date() } });
       if (!dto.approve) return;
       if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
-        const b = await this.balance(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear());
-        await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: num(b.taken) + num(r.days) } });
+        const allocation = await consumeLeave(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear(), num(r.days));
+        await tx.leaveRequest.update({ where: { id }, data: { allocation } });
       }
       const absType = await tx.absenceType.findUnique({ where: { code: r.leaveType.paid ? 'CONGE' : 'CONGE_SS' } });
       const overlap = await tx.absence.findFirst({ where: { employeeId: r.employeeId, status: { not: 'REJECTED' }, date: { lte: r.endDate }, endDate: { gte: r.startDate } } });
@@ -95,8 +120,11 @@ export class LeaveService {
         if (ab?.transmittedAt) throw new DomainError('ALREADY_TRANSMITTED', 'Leave already transmitted to payroll; a regularisation is required', 409);
         if (ab) await tx.absence.update({ where: { id: ab.id }, data: { status: 'REJECTED', dedupKey: `LEAVE|${r.id}#cancelled`, notes: 'Congé annulé' } });
         if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
-          const b = await this.balance(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear());
-          await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: Math.max(0, num(b.taken) - num(r.days)) } });
+          const alloc = (r.allocation as Record<string, number> | null) ?? { [r.startDate.getUTCFullYear()]: num(r.days) };
+          for (const [y, days] of Object.entries(alloc)) {
+            const b = await this.balance(tx, r.employeeId, r.leaveTypeId, Number(y));
+            await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: Math.max(0, round2(num(b.taken) - days)) } });
+          }
         }
       }
       await tx.leaveRequest.update({ where: { id }, data: { status: 'CANCELLED', decidedBy: ctx.user.name, decidedAt: new Date() } });
@@ -115,6 +143,24 @@ export class LeaveService {
     return serialize({ total, page, pageSize: 50, data }, DATE_ONLY);
   }
 
+  /** Per employee: earned / taken / remaining for N and N-1, and the N-2 carry-over (reliquat), for the annual paid leave. */
+  async summary(ctx: Ctx, q: { year?: string; employeeId?: string; q?: string }) {
+    const year = parseInt(q.year || String(new Date().getUTCFullYear()), 10);
+    const type = await ctx.db.leaveType.findFirst({ where: { active: true, paid: true, exceptional: false, accrualPerMonth: { gt: 0 } }, orderBy: { code: 'asc' } });
+    if (!type) return { year, leaveType: null, rows: [] };
+    const emps = await ctx.db.employee.findMany({
+      where: { deletedAt: null, status: { not: 'EXITED' }, ...employeeScope(ctx.user), ...(q.employeeId ? { id: q.employeeId } : {}), ...(q.q ? { OR: [{ matricule: { contains: q.q, mode: 'insensitive' } }, { lastName: { contains: q.q, mode: 'insensitive' } }, { firstName: { contains: q.q, mode: 'insensitive' } }] } : {}) },
+      select: { id: true, matricule: true, lastName: true, firstName: true, leaveDaysPerMonth: true }, orderBy: { matricule: 'asc' }, take: 500,
+    });
+    const bals = await ctx.db.leaveBalance.findMany({ where: { leaveTypeId: type.id, employeeId: { in: emps.map((e) => e.id) }, year: { gte: year - 2, lte: year } } });
+    const rows = emps.map((e) => {
+      const by = (y: number) => { const b = bals.find((x) => x.employeeId === e.id && x.year === y); const earned = b ? round2(num(b.entitled) + num(b.carried)) : 0; const taken = b ? num(b.taken) : 0; return { earned, taken, remaining: round2(earned - taken) }; };
+      const n = by(year), n1 = by(year - 1), n2 = by(year - 2);
+      return { ...e, perMonth: e.leaveDaysPerMonth !== null ? num(e.leaveDaysPerMonth) : num(type.accrualPerMonth), n, n1, n2Remaining: Math.max(0, n2.remaining), total: round2(Math.max(0, n2.remaining) + Math.max(0, n1.remaining) + Math.max(0, n.remaining)) };
+    });
+    return serialize({ year, leaveType: { code: type.code, name: type.name, accrualPerMonth: num(type.accrualPerMonth) }, rows }, DATE_ONLY);
+  }
+
   /** Monthly accrual, idempotent per month (guard key in settings). */
   async accrue(ctx: Ctx, body: unknown) {
     const { year, month } = parse(z.object({ year: z.coerce.number().int().min(2000), month: z.coerce.number().int().min(1).max(12) }), body);
@@ -122,11 +168,13 @@ export class LeaveService {
     if (await ctx.db.setting.findUnique({ where: { key: guard } })) throw new DomainError('ALREADY_DONE', `Accrual for ${year}-${month} already processed`, 409);
     const types = await ctx.db.leaveType.findMany({ where: { active: true, accrualPerMonth: { gt: 0 } } });
     const monthEnd = addDays(d(`${year}-${String(month).padStart(2, '0')}-01`), 31);
-    const emps = await ctx.db.employee.findMany({ where: { deletedAt: null, status: { not: 'EXITED' }, hireDate: { lte: monthEnd } }, select: { id: true } });
+    const emps = await ctx.db.employee.findMany({ where: { deletedAt: null, status: { not: 'EXITED' }, hireDate: { lte: monthEnd } }, select: { id: true, leaveDaysPerMonth: true } });
     let n = 0;
     for (const t of types) for (const e of emps) {
       const b = await this.balance(ctx.db, e.id, t.id, year);
-      await ctx.db.leaveBalance.update({ where: { id: b.id }, data: { entitled: round2(num(b.entitled) + num(t.accrualPerMonth)) } });
+      // the employee's own monthly entitlement (if set) overrides the leave type's for the annual paid leave
+      const perMonth = e.leaveDaysPerMonth !== null && t.paid && !t.exceptional ? num(e.leaveDaysPerMonth) : num(t.accrualPerMonth);
+      await ctx.db.leaveBalance.update({ where: { id: b.id }, data: { entitled: round2(num(b.entitled) + perMonth) } });
       n++;
     }
     await ctx.db.setting.create({ data: { key: guard, value: { by: ctx.user.name, at: new Date().toISOString(), balances: n } } });
@@ -134,24 +182,6 @@ export class LeaveService {
     return { updated: n };
   }
 
-  async carryForward(ctx: Ctx, body: unknown) {
-    const { fromYear } = parse(z.object({ fromYear: z.coerce.number().int() }), body);
-    const guard = `leave.carried.${fromYear}`;
-    if (await ctx.db.setting.findUnique({ where: { key: guard } })) throw new DomainError('ALREADY_DONE', `Carry-forward from ${fromYear} already processed`, 409);
-    const bals = await ctx.db.leaveBalance.findMany({ where: { year: fromYear }, include: { leaveType: true } });
-    let n = 0;
-    for (const b of bals) {
-      const remaining = num(b.entitled) + num(b.carried) - num(b.taken);
-      const carry = Math.min(Math.max(0, remaining), num(b.leaveType.carryForwardMax));
-      if (carry <= 0) continue;
-      const nb = await this.balance(ctx.db, b.employeeId, b.leaveTypeId, fromYear + 1);
-      await ctx.db.leaveBalance.update({ where: { id: nb.id }, data: { carried: carry } });
-      n++;
-    }
-    await ctx.db.setting.create({ data: { key: guard, value: { by: ctx.user.name, at: new Date().toISOString(), balances: n } } });
-    await this.audit.log(ctx, 'CARRY_FORWARD', 'leaveBalance', null, null, { fromYear, balances: n });
-    return { updated: n };
-  }
 }
 
 @Injectable()
@@ -237,7 +267,7 @@ export class LeaveTrainingController {
   @Post('leave/requests/:id/decide') @Perm('leave.validate') decide(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.leave.decide(ctx, id, b); }
   @Post('leave/requests/:id/cancel') @Perm('leave.update') cancel(@C() ctx: Ctx, @Param('id') id: string) { return this.leave.cancel(ctx, id); }
   @Post('leave/accrue') @Perm('leave.validate') accrue(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.accrue(ctx, b); }
-  @Post('leave/carry-forward') @Perm('leave.validate') carry(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.carryForward(ctx, b); }
+  @Get('leave/summary') @Perm('leave.view') summary(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.leave.summary(ctx, q); }
 
   @Get('training/sessions/:id') @Perm('training.view') session(@C() ctx: Ctx, @Param('id') id: string) { return this.training.sessionDetail(ctx, id); }
   @Post('training/sessions/:id/enrol') @Perm('training.update') enrol(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.training.enrol(ctx, id, b); }

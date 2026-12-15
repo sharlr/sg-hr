@@ -20,7 +20,7 @@ const CreateAssignment = z.object({
 const UpdateAssignment = z.object({ employeeId: z.string().uuid().optional(), postId: z.string().uuid().nullable().optional(), startTime: time.optional(), endTime: time.optional(), notes: z.string().max(500).optional(), reason: z.string().max(500).optional(), force: z.boolean().optional() });
 const Copy = z.object({ fromStart: zDate, fromEnd: zDate, toStart: zDate, siteId: z.string().uuid().optional() });
 const Publish = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional() });
-const Cycle = z.object({ cycleId: z.string().uuid(), employeeIds: z.array(z.string().uuid()).min(1), postId: z.string().uuid().nullable().optional(), from: zDate, to: zDate, offset: z.coerce.number().int().min(0).default(0) });
+const Cycle = z.object({ cycleId: z.string().uuid().optional(), templateId: z.string().uuid().optional(), weekdays: z.array(z.coerce.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6]), employeeIds: z.array(z.string().uuid()).min(1), postId: z.string().uuid().nullable().optional(), from: zDate, to: zDate, offset: z.coerce.number().int().min(0).default(0) }).refine((v) => !!v.cycleId !== !!v.templateId, { message: 'cycleId or templateId (exactly one)' });
 const Swap = z.object({ assignmentId: z.string().uuid(), toEmployeeId: z.string().uuid(), reason: z.string().max(500).optional() });
 
 export interface Violation { code: string; message: string }
@@ -157,14 +157,19 @@ export class PlanningService {
 
   async generateCycle(ctx: Ctx, body: unknown) {
     const dto = parse(Cycle, body);
-    const cycle = await ctx.db.rotationCycle.findUnique({ where: { id: dto.cycleId } });
+    const all = await ctx.db.shiftTemplate.findMany();
+    const templates = new Map(all.map((t) => [t.code, t]));
+    // Fixed schedule = a one-day 'cycle' of the chosen template, restricted to the chosen ISO weekdays.
+    const fixed = dto.templateId ? all.find((t) => t.id === dto.templateId) : null;
+    if (dto.templateId && !fixed) throw notFound('Shift template');
+    const cycle = fixed ? { code: `FIXE:${fixed.code}`, pattern: [fixed.code] } : await ctx.db.rotationCycle.findUnique({ where: { id: dto.cycleId } });
     if (!cycle || !cycle.pattern.length) throw notFound('Rotation cycle');
-    const templates = new Map((await ctx.db.shiftTemplate.findMany()).map((t) => [t.code, t]));
     let created = 0;
     const skipped: { employeeId: string; date: string; reason: string }[] = [];
     const days = Math.round((d(dto.to).getTime() - d(dto.from).getTime()) / 86400000) + 1;
     for (const [ei, employeeId] of dto.employeeIds.entries()) {
       for (let k = 0; k < days; k++) {
+        if (fixed && !dto.weekdays.includes(addDays(d(dto.from), k).getUTCDay() || 7)) continue;
         const code = cycle.pattern[(k + dto.offset + ei) % cycle.pattern.length];
         if (!code || code === 'REST') continue;
         const t = templates.get(code);

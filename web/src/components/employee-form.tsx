@@ -6,7 +6,7 @@ import { Field, Input, Select, Textarea } from './ui';
 import { RefSelect } from './resource';
 
 export type Emp = Record<string, any>;
-export const SENSITIVE = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount'];
+export const SENSITIVE = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup'];
 
 export function EmployeeForm({ value, onChange, errors, mode }: { value: Emp; onChange: (v: Emp) => void; errors: Record<string, string>; mode: 'create' | 'edit' }) {
   const { t } = useI18n();
@@ -22,11 +22,14 @@ export function EmployeeForm({ value, onChange, errors, mode }: { value: Emp; on
           <Field label={t('f.gender')}><Select value={value.gender ?? ''} placeholder={t('c.select')} options={['M', 'F'].map((x) => ({ value: x, label: t(`e.${x}`) }))} onChange={(e) => set('gender', e.target.value || null)} /></Field>
           {sens && <>{txt('birthDate', 'date')}{txt('birthPlace')}{txt('nationality')}
             <Field label={t('f.maritalStatus')}><Select value={value.maritalStatus ?? ''} placeholder={t('c.select')} options={['SINGLE', 'MARRIED', 'DIVORCED', 'WIDOWED'].map((x) => ({ value: x, label: t(`e.${x}`) }))} onChange={(e) => set('maritalStatus', e.target.value || null)} /></Field>
-            {txt('childrenCount', 'number')}{txt('idDocType')}{txt('idDocNumber')}{txt('idDocExpiry', 'date')}</>}
+            {txt('childrenCount', 'number')}{txt('idDocType')}{txt('idDocNumber')}{txt('idDocExpiry', 'date')}{txt('cnssNumber')}<Field label={t('f.bloodGroup')}><Select value={value.bloodGroup ?? ''} placeholder={t('c.select')} options={['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'].map((x) => ({ value: x, label: x }))} onChange={(e) => set('bloodGroup', e.target.value || null)} /></Field></>}
         </div>
       </fieldset>
       <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('tab.contacts')}</legend>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">{txt('phone')}{txt('email', 'email')}{sens && <>{txt('emergencyContact')}<Field label={t('f.address')} className="md:col-span-3"><Textarea value={value.address ?? ''} onChange={(e) => set('address', e.target.value)} /></Field></>}</div>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">{txt('phone')}{txt('phone2')}{txt('email', 'email')}{sens && <>{txt('emergencyContact')}{txt('emergencyPhone')}<Field label={t('f.address')} className="md:col-span-3"><Textarea value={value.address ?? ''} onChange={(e) => set('address', e.target.value)} /></Field></>}</div>
+      </fieldset>
+      <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('p.emp.quals')}</legend>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">{txt('educationLevel')}{txt('languages')}{txt('drivingLicense')}{txt('weaponPermitNumber')}{txt('weaponPermitExpiry', 'date')}</div>
       </fieldset>
       <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('tab.assignment')}</legend>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -39,6 +42,8 @@ export function EmployeeForm({ value, onChange, errors, mode }: { value: Emp; on
           {mode === 'create' && txt('hireDate', 'date', true)}
           {can('salary.view') && mode === 'create' && txt('baseSalary', 'number')}
           {sens && <>{txt('bankName')}{txt('bankAccount')}</>}
+          <Field label={t('f.leaveDaysPerMonth')} hint={t('p.emp.leaveHint')}><Input type="number" step="0.25" value={value.leaveDaysPerMonth ?? ''} onChange={(e) => set('leaveDaysPerMonth', e.target.value === '' ? null : Number(e.target.value))} /></Field>
+          {can('payrollconfig.view') && <Field label={t('f.payrollTemplateId')}><RefSelect resource="payroll-templates" value={value.payrollTemplateId} onChange={(v) => set('payrollTemplateId', v)} /></Field>}
         </div>
       </fieldset>
     </div>

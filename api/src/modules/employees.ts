@@ -1,4 +1,6 @@
-import { Body, Controller, Get, Injectable, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Get, Injectable, Param, Patch, Post, Res } from '@nestjs/common';
+import type { Response } from 'express';
+import { promises as fs } from 'fs';
 import { ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Prisma } from '../../generated/tenant';
@@ -11,7 +13,7 @@ import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.servi
 import { getSetting, nextSequence } from './shared';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
 
-export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount'];
+export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup'];
 export const SALARY_FIELDS = ['baseSalary'];
 const ASSIGNMENT_FIELDS = ['companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId'];
 
@@ -42,6 +44,18 @@ const base = {
   hireDate: zDate,
   baseSalary: z.coerce.number().min(0).optional(),
   extraFields: z.record(z.any()).nullable().optional(),
+  cnssNumber: z.string().max(40).nullable().optional(),
+  bloodGroup: z.string().max(5).nullable().optional(),
+  phone2: z.string().max(30).nullable().optional(),
+  emergencyPhone: z.string().max(30).nullable().optional(),
+  educationLevel: z.string().max(100).nullable().optional(),
+  languages: z.string().max(200).nullable().optional(),
+  drivingLicense: z.string().max(60).nullable().optional(),
+  weaponPermitNumber: z.string().max(60).nullable().optional(),
+  weaponPermitExpiry: zDate.nullable().optional(),
+  leaveDaysPerMonth: z.coerce.number().min(0).max(10).nullable().optional(),
+  payrollTemplateId: z.string().uuid().nullable().optional(),
+  photoDocumentId: z.string().uuid().nullable().optional(),
 };
 export const CreateEmployee = z.object(base);
 const UpdateEmployee = z.object({ ...base, hireDate: zDate.optional(), companyId: z.string().uuid().optional(), establishmentId: z.string().uuid().optional(), effectiveDate: zDate.optional(), reason: z.string().max(500).optional(), status: z.enum(['ACTIVE', 'SUSPENDED']).optional() }).partial();
@@ -51,7 +65,7 @@ const Transfer = z.object({
   positionId: z.string().uuid().nullable().optional(), categoryId: z.string().uuid().nullable().optional(), managerId: z.string().uuid().nullable().optional(),
 });
 
-const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate'];
+const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate', 'weaponPermitExpiry'];
 function toData(input: Record<string, unknown>) {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
@@ -238,6 +252,15 @@ export class EmployeesController {
   @Get(':id') @Perm('employees.view')
   async get(@C() ctx: Ctx, @Param('id') id: string) {
     return stripEmployee(ctx, serialize(await this.svc.get(ctx, id), DATE_ONLY) as Record<string, unknown>);
+  }
+
+  /** Employee photo (document of category PHOTO referenced by photoDocumentId), served inline and not audited per view. */
+  @Get(':id/photo') @Perm('employees.view')
+  async photo(@C() ctx: Ctx, @Param('id') id: string, @Res() res: Response) {
+    const e = await ctx.db.employee.findFirst({ where: { id, ...employeeScope(ctx.user) }, select: { photoDocumentId: true } });
+    const doc = e?.photoDocumentId ? await ctx.db.document.findUnique({ where: { id: e.photoDocumentId } }) : null;
+    if (!doc || doc.employeeId !== id || !/^image\/(png|jpeg|webp)$/.test(doc.mimeType) || doc.storagePath.startsWith('db:')) throw notFound('Photo');
+    res.set({ 'Content-Type': doc.mimeType, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' }).send(await fs.readFile(doc.storagePath));
   }
 
   @Get(':id/profile') @Perm('employees.view')
