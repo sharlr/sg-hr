@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Injectable, Param, Patch, Post, Res } from '@nestjs/common';
+import { Body, Controller, Get, Injectable, Param, Patch, Post, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { promises as fs } from 'fs';
 import { ApiTags } from '@nestjs/swagger';
@@ -13,7 +13,7 @@ import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.servi
 import { getSetting, nextSequence } from './shared';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
 
-export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup'];
+export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry'];
 export const SALARY_FIELDS = ['baseSalary'];
 const ASSIGNMENT_FIELDS = ['companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId'];
 
@@ -56,6 +56,13 @@ const base = {
   leaveDaysPerMonth: z.coerce.number().min(0).max(10).nullable().optional(),
   payrollTemplateId: z.string().uuid().nullable().optional(),
   photoDocumentId: z.string().uuid().nullable().optional(),
+  motherName: z.string().max(150).nullable().optional(),
+  cnssCardNumber: z.string().max(40).nullable().optional(),
+  residencePermitNumber: z.string().max(60).nullable().optional(),
+  residencePermitExpiry: zDate.nullable().optional(),
+  workPermitNumber: z.string().max(60).nullable().optional(),
+  workPermitExpiry: zDate.nullable().optional(),
+  drivingLicenseExpiry: zDate.nullable().optional(),
 };
 export const CreateEmployee = z.object(base);
 const UpdateEmployee = z.object({ ...base, hireDate: zDate.optional(), companyId: z.string().uuid().optional(), establishmentId: z.string().uuid().optional(), effectiveDate: zDate.optional(), reason: z.string().max(500).optional(), status: z.enum(['ACTIVE', 'SUSPENDED']).optional() }).partial();
@@ -65,7 +72,33 @@ const Transfer = z.object({
   positionId: z.string().uuid().nullable().optional(), categoryId: z.string().uuid().nullable().optional(), managerId: z.string().uuid().nullable().optional(),
 });
 
-const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate', 'weaponPermitExpiry'];
+const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate', 'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry'];
+
+/** Identity / permit documents with an expiry date, and whether they are personal (sensitive) data. */
+const EXPIRING_DOCS = [
+  { kind: 'CNI', date: 'idDocExpiry', number: 'idDocNumber', sensitive: true },
+  { kind: 'CARTE_SEJOUR', date: 'residencePermitExpiry', number: 'residencePermitNumber', sensitive: true },
+  { kind: 'AUTORISATION_TRAVAIL', date: 'workPermitExpiry', number: 'workPermitNumber', sensitive: true },
+  { kind: 'PERMIS', date: 'drivingLicenseExpiry', number: 'drivingLicense', sensitive: false },
+  { kind: 'PORT_ARME', date: 'weaponPermitExpiry', number: 'weaponPermitNumber', sensitive: false },
+] as const;
+
+/** Documents expired or expiring within `days` days, for active employees (oldest first). */
+export async function expiringDocuments(db: TenantDb, days: number, opts: { sensitive: boolean; scope?: Prisma.EmployeeWhereInput }) {
+  const today = d(ymd(new Date()));
+  const limit = new Date(today.getTime() + days * 86400000);
+  const docs = EXPIRING_DOCS.filter((x) => opts.sensitive || !x.sensitive);
+  const emps = await db.employee.findMany({
+    where: { deletedAt: null, status: { not: 'EXITED' }, ...(opts.scope ?? {}), OR: docs.map((x) => ({ [x.date]: { lte: limit } })) },
+    select: { id: true, matricule: true, lastName: true, firstName: true, ...Object.fromEntries(docs.flatMap((x) => [[x.date, true], [x.number, true]])) },
+  });
+  const out: { employee: { id: string; matricule: string; lastName: string; firstName: string }; kind: string; number: string | null; expiresAt: string; expired: boolean }[] = [];
+  for (const e of emps as Record<string, any>[]) for (const x of docs) {
+    const at = e[x.date] as Date | null;
+    if (at && at <= limit) out.push({ employee: { id: e.id, matricule: e.matricule, lastName: e.lastName, firstName: e.firstName }, kind: x.kind, number: e[x.number] ?? null, expiresAt: ymd(at), expired: at < today });
+  }
+  return out.sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
+}
 function toData(input: Record<string, unknown>) {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(input)) {
@@ -248,6 +281,9 @@ export class EmployeesController {
   checkDup(@C() ctx: Ctx, @Body() body: Record<string, string>) {
     return this.svc.findDuplicates(ctx.db, body, body.excludeId);
   }
+
+  @Get('expiring-documents') @Perm('employees.view')
+  expiring(@C() ctx: Ctx, @Query('days') days?: string) { return expiringDocuments(ctx.db, Math.min(365, parseInt(days || '60', 10) || 60), { sensitive: can(ctx.user, 'employees.sensitive'), scope: employeeScope(ctx.user) }); }
 
   @Get(':id') @Perm('employees.view')
   async get(@C() ctx: Ctx, @Param('id') id: string) {

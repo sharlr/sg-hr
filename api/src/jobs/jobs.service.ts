@@ -7,6 +7,8 @@ import { calculatePeriod } from '../modules/payroll-engine';
 import { applyImport } from '../modules/imports-apply';
 import { ControlDb } from '../tenancy/control-db.service';
 import { relocateDemoSites, simulateDemoGps } from '../seed/demo-geo';
+import { expiringDocuments } from '../modules/employees';
+import { notifyRoles } from '../modules/shared';
 
 export interface TenantJob { tenant: string; userName: string; [k: string]: unknown }
 
@@ -22,6 +24,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
   private workers: Worker[] = [];
 
   private demoTimer?: NodeJS.Timeout;
+  private alertTimer?: NodeJS.Timeout;
 
   constructor(private clients: TenantClients, private control: ControlDb) {}
 
@@ -62,6 +65,26 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     });
     this.log.log('Workers started (payroll, imports)');
     this.startDemoGps();
+    this.startDocumentAlerts();
+  }
+
+  /** Once a day per organisation: notify HR of identity / permit documents expired or expiring within 30 days. */
+  private startDocumentAlerts() {
+    const tick = async () => {
+      const today = new Date().toISOString().slice(0, 10);
+      for (const t of await this.control.tenant.findMany({ where: { status: 'ACTIVE' } }).catch(() => [])) {
+        try {
+          const db = this.clients.forDb(t.dbName);
+          const last = await db.setting.findUnique({ where: { key: 'alerts.documents.lastRun' } });
+          if (last?.value === today) continue;
+          const docs = await expiringDocuments(db, 30, { sensitive: true });
+          if (docs.length) await notifyRoles(db, ['HR_MANAGER', 'HR_OFFICER'], `${docs.length} document(s) expiré(s) ou à renouveler sous 30 jours`, docs.slice(0, 5).map((x) => `${x.employee.matricule} ${x.kind} ${x.expiresAt}`).join(' · '), '/hr/overview', docs.some((x) => x.expired) ? 'warning' : 'info');
+          await db.setting.upsert({ where: { key: 'alerts.documents.lastRun' }, update: { value: today }, create: { key: 'alerts.documents.lastRun', value: today } });
+        } catch (e) { this.log.warn(`document alerts ${t.code}: ${(e as Error).message}`); }
+      }
+    };
+    setTimeout(() => void tick(), 120000).unref(); // first run after start-up, once the API has applied migrations
+    this.alertTimer = setInterval(tick, 3600000);
   }
 
   /** DEMO tenants only: put sites on real Djibouti places once, then keep live GPS positions fresh every 5 minutes. */
@@ -87,6 +110,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy() {
     clearInterval(this.demoTimer);
+    clearInterval(this.alertTimer);
     await Promise.all(this.workers.map((w) => w.close()));
     await Promise.all(Object.values(this.queues).map((q) => q.close()));
     await this.connection?.quit();

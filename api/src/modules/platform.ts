@@ -212,6 +212,14 @@ export class PlatformModuleController {
   @Get('documents/:id/download') @Perm('documents.view') download(@C() ctx: Ctx, @Param('id') id: string, @Res() res: Response) { return this.docs.download(ctx, id, res); }
   @Delete('documents/:id') @Perm('documents.delete') archive(@C() ctx: Ctx, @Param('id') id: string) { return this.docs.archive(ctx, id); }
 
+  // drop-down lists (education, languages, licences, skills, nationalities) — any signed-in user
+  @Get('choices') async choices(@C() ctx: Ctx) {
+    const items = await ctx.db.choiceItem.findMany({ where: { active: true }, orderBy: [{ list: 'asc' }, { sortOrder: 'asc' }, { value: 'asc' }] });
+    const out: Record<string, string[]> = {};
+    for (const i of items) (out[i.list] ??= []).push(i.value);
+    return out;
+  }
+
   // notifications (own)
   @Get('notifications') async notifications(@C() ctx: Ctx) {
     const [items, unread] = await Promise.all([ctx.db.notification.findMany({ where: { userId: ctx.user.id }, orderBy: { createdAt: 'desc' }, take: 50 }), ctx.db.notification.count({ where: { userId: ctx.user.id, read: false } })]);

@@ -51,13 +51,10 @@ function Requests() {
 }
 function Balances() {
   const { t, fmt } = useI18n();
-  const { can } = useSession();
-  const toast = useToast();
   const [year, setYear] = useState(new Date().getFullYear());
   const [q, setQ] = useState('');
   const { data, loading, error, reload } = useFetch<any>('leave/summary', { year, q });
   const n = (v: number) => fmt.num(v, 1);
-  const setPerMonth = async (id: string, v: string) => { try { await api.patch(`employees/${id}`, { leaveDaysPerMonth: v === '' ? null : Number(v) }); toast.push(t('c.saved')); reload(); } catch (e) { toast.error(e); } };
   return <Card pad={false} title={`${t('p.leave.balances')}${data?.leaveType ? ' — ' + data.leaveType.name : ''}`} actions={<>
     <Input aria-label={t('c.search')} placeholder={t('c.search')} value={q} onChange={(e) => setQ(e.target.value)} className="w-48" />
     <Input aria-label={t('f.year')} type="number" value={year} onChange={(e) => setYear(Number(e.target.value))} className="w-24" />
@@ -70,7 +67,7 @@ function Balances() {
         <tr><th className="border-s px-2 py-1 text-end">{t('p.leave.remaining')}</th>{[0, 1].flatMap((i) => [<th key={'a' + i} className="border-s px-2 py-1 text-end">{t('p.leave.earned')}</th>, <th key={'b' + i} className="px-2 py-1 text-end">{t('f.taken')}</th>, <th key={'c' + i} className="px-2 py-1 text-end">{t('p.leave.remaining')}</th>])}</tr></thead>
       <tbody className="divide-y divide-slate-100">{data.rows.map((r: any) => <tr key={r.id}>
         <td className="px-2 py-1"><span className="font-mono text-xs">{r.matricule}</span> {r.lastName} {r.firstName}</td>
-        <td className="px-2 py-1 text-end">{can('employees.update') ? <Input aria-label={t('f.leaveDaysPerMonth')} type="number" step="0.25" defaultValue={r.perMonth} onBlur={(e) => Number(e.target.value) !== r.perMonth && setPerMonth(r.id, e.target.value)} className="ms-auto w-20 text-end" /> : n(r.perMonth)}</td>
+        <td className="px-2 py-1 text-end"><a className="text-teal-700 underline" href={`/hr/employees/${r.id}`}>{n(r.perMonth)}</a></td>
         <td className="border-s px-2 py-1 text-end">{n(r.n2Remaining)}</td>
         <td className="border-s px-2 py-1 text-end">{n(r.n1.earned)}</td><td className="px-2 py-1 text-end">{n(r.n1.taken)}</td><td className="px-2 py-1 text-end">{n(r.n1.remaining)}</td>
         <td className="border-s px-2 py-1 text-end">{n(r.n.earned)}</td><td className="px-2 py-1 text-end">{n(r.n.taken)}</td><td className="px-2 py-1 text-end">{n(r.n.remaining)}</td>

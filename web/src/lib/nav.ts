@@ -52,6 +52,7 @@ export const NAV: { group: string; items: NavItem[] }[] = [
     { href: '/admin/users', key: 'nav.users', perm: 'users.view', icon: UserCog },
     { href: '/admin/audit', key: 'nav.audit', perm: 'audit.view', icon: ShieldCheck },
     { href: '/admin/settings', key: 'nav.settings', perm: 'settings.view', icon: Settings },
+    { href: '/admin/lists', key: 'nav.lists', perm: 'settings.view', icon: ClipboardList },
   ] },
 ];
 export const LogoutIcon = LogOut;

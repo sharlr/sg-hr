@@ -30,6 +30,8 @@ export default function EmployeeProfile() {
   if (loading && !data) return <Loading />;
   if (error) return <ErrorState error={error} onRetry={reload} />;
   const e = data.employee, o = data.org;
+  // expiry date in red when passed, amber within 60 days
+  const exp = (v?: string | null) => { if (!v) return '—'; const days = (Date.parse(v) - Date.now()) / 86400000; return days < 0 ? <Badge tone="crit">{fmt.date(v)} — {t('p.emp.expired')}</Badge> : days <= 60 ? <Badge tone="warn">{fmt.date(v)} — {t('p.emp.expiresSoon')}</Badge> : fmt.date(v); };
   const tabs = [
     { key: 'identity', label: t('tab.identity') }, { key: 'employment', label: t('tab.employment') }, { key: 'contracts', label: t('tab.contracts'), badge: data.contracts.length },
     { key: 'attendance', label: t('tab.attendance') }, { key: 'absences', label: t('tab.absences'), badge: data.absences.length }, { key: 'leave', label: t('tab.leave') },
@@ -41,7 +43,7 @@ export default function EmployeeProfile() {
     setBusy(true);
     try {
       const body: Emp = {};
-      for (const k of ['lastName', 'firstName', 'gender', 'birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'email', 'phone', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId', 'cnssNumber', 'bloodGroup', 'phone2', 'emergencyPhone', 'educationLevel', 'languages', 'drivingLicense', 'weaponPermitNumber', 'weaponPermitExpiry', 'leaveDaysPerMonth', 'payrollTemplateId']) if (k in edit!) body[k] = edit![k];
+      for (const k of ['lastName', 'firstName', 'gender', 'birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'email', 'phone', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId', 'cnssNumber', 'bloodGroup', 'phone2', 'emergencyPhone', 'educationLevel', 'languages', 'drivingLicense', 'weaponPermitNumber', 'weaponPermitExpiry', 'leaveDaysPerMonth', 'payrollTemplateId', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry', 'drivingLicenseExpiry']) if (k in edit!) body[k] = edit![k];
       await api.patch(`employees/${id}`, body);
       toast.push(t('c.saved')); setEdit(null); reload();
     } catch (err) { toast.error(err); } finally { setBusy(false); }
@@ -83,9 +85,9 @@ export default function EmployeeProfile() {
       <Tabs tabs={tabs} active={tab} onChange={setTab} />
       {tab === 'identity' && <Card><KV items={[
         [t('f.matricule'), <span className="font-mono">{e.matricule}</span>], [t('f.lastName'), e.lastName], [t('f.firstName'), e.firstName], [t('f.gender'), e.gender && t(`e.${e.gender}`)],
-        ...(can('employees.sensitive') ? [[t('f.birthDate'), fmt.date(e.birthDate)], [t('f.birthPlace'), e.birthPlace], [t('f.nationality'), e.nationality], [t('f.maritalStatus'), e.maritalStatus && t(`e.${e.maritalStatus}`)], [t('f.childrenCount'), e.childrenCount], [t('f.idDocType'), e.idDocType], [t('f.idDocNumber'), e.idDocNumber], [t('f.idDocExpiry'), fmt.date(e.idDocExpiry)], [t('f.bankName'), e.bankName], [t('f.bankAccount'), e.bankAccount], [t('f.address'), e.address], [t('f.emergencyContact'), e.emergencyContact], [t('f.emergencyPhone'), e.emergencyPhone], [t('f.cnssNumber'), e.cnssNumber], [t('f.bloodGroup'), e.bloodGroup]] as [string, React.ReactNode][] : [[t('f.idDocNumber'), <Badge>{t('c.noAccess')}</Badge>]] as [string, React.ReactNode][]),
+        ...(can('employees.sensitive') ? [[t('f.birthDate'), fmt.date(e.birthDate)], [t('f.birthPlace'), e.birthPlace], [t('f.nationality'), e.nationality], [t('f.motherName'), e.motherName], [t('f.maritalStatus'), e.maritalStatus && t(`e.${e.maritalStatus}`)], [t('f.childrenCount'), e.childrenCount], [t('f.idDocType'), e.idDocType], [t('f.idDocNumber'), e.idDocNumber], [t('f.idDocExpiry'), exp(e.idDocExpiry)], [t('f.bankName'), e.bankName], [t('f.bankAccount'), e.bankAccount], [t('f.address'), e.address], [t('f.emergencyContact'), e.emergencyContact], [t('f.emergencyPhone'), e.emergencyPhone], [t('f.cnssNumber'), e.cnssNumber], [t('f.cnssCardNumber'), e.cnssCardNumber], [t('f.bloodGroup'), e.bloodGroup], [t('f.residencePermitNumber'), e.residencePermitNumber], [t('f.residencePermitExpiry'), exp(e.residencePermitExpiry)], [t('f.workPermitNumber'), e.workPermitNumber], [t('f.workPermitExpiry'), exp(e.workPermitExpiry)]] as [string, React.ReactNode][] : [[t('f.idDocNumber'), <Badge>{t('c.noAccess')}</Badge>]] as [string, React.ReactNode][]),
         [t('f.phone'), e.phone], [t('f.phone2'), e.phone2], [t('f.email'), e.email],
-        [t('f.educationLevel'), e.educationLevel], [t('f.languages'), e.languages], [t('f.drivingLicense'), e.drivingLicense], [t('f.weaponPermitNumber'), e.weaponPermitNumber], [t('f.weaponPermitExpiry'), fmt.date(e.weaponPermitExpiry)],
+        [t('f.educationLevel'), e.educationLevel], [t('f.languages'), e.languages], [t('f.drivingLicense'), e.drivingLicense], [t('f.drivingLicenseExpiry'), exp(e.drivingLicenseExpiry)], [t('f.weaponPermitNumber'), e.weaponPermitNumber], [t('f.weaponPermitExpiry'), exp(e.weaponPermitExpiry)],
       ]} /></Card>}
       {tab === 'employment' && <Card><KV items={[
         [t('f.companyId'), o.company?.name], [t('f.establishmentId'), o.establishment?.name], [t('f.departmentId'), o.department?.name], [t('f.positionId'), o.position?.title], [t('f.categoryId'), o.category?.name],
@@ -96,6 +98,7 @@ export default function EmployeeProfile() {
       {tab === 'attendance' && <Card title={t('tab.attendance')} pad={false}>{!data.events.length ? <Empty /> : <DataTable dense cols={[{ key: 'date', label: t('f.date'), render: (r: any) => fmt.date(r.date) }, { key: 'type', label: t('f.type'), render: (r: any) => t(`e.${r.type}`) }, { key: 'actualTime', label: t('c.time'), render: (r: any) => fmt.time(r.actualTime) }, { key: 'endTime', label: t('c.endTime'), render: (r: any) => fmt.time(r.endTime) }, { key: 'source', label: t('f.source'), render: (r: any) => t(`e.${r.source}`) }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> }]} rows={data.events} />}
         {data.assignments.length > 0 && <div className="border-t p-3 text-xs text-slate-600"><p className="mb-1 font-semibold">{t('nav.schedule')}</p><div className="flex flex-wrap gap-1">{data.assignments.map((a: any) => <span key={a.id} className="rounded bg-pale px-1.5 py-0.5">{fmt.date(a.date)} {fmt.time(a.startAt)}–{fmt.time(a.endAt)} {a.post?.code}</span>)}</div></div>}</Card>}
       {tab === 'absences' && <Card pad={false}>{!data.absences.length ? <Empty /> : <DataTable dense cols={[{ key: 'date', label: t('c.from'), render: (r: any) => fmt.date(r.date) }, { key: 'endDate', label: t('c.to'), render: (r: any) => fmt.date(r.endDate) }, { key: 'hours', label: t('f.hours'), align: 'end', render: (r: any) => fmt.num(r.hours, 2) }, { key: 'type', label: t('f.type'), render: (r: any) => r.absenceType?.name ?? '—' }, { key: 'source', label: t('f.source'), render: (r: any) => t(`e.${r.source}`) }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> }, { key: 'paid', label: t('f.paid'), render: (r: any) => r.paid === null ? '—' : r.paid ? '✓' : '✗' }]} rows={data.absences} />}</Card>}
+      {tab === 'leave' && <LeaveSummary id={id} perMonth={e.leaveDaysPerMonth} />}
       {tab === 'leave' && <div className="grid gap-4 lg:grid-cols-2">
         <Card title={t('f.entitled')} pad={false}>{!data.leaveBalances.length ? <Empty /> : <DataTable dense cols={[{ key: 't', label: t('f.leaveTypeId'), render: (r: any) => r.leaveType.name }, { key: 'year', label: t('f.year') }, { key: 'entitled', label: t('f.entitled'), align: 'end' }, { key: 'carried', label: t('f.carried'), align: 'end' }, { key: 'taken', label: t('f.taken'), align: 'end' }, { key: 'rem', label: '=', align: 'end', render: (r: any) => fmt.num(r.entitled + r.carried - r.taken, 1) }]} rows={data.leaveBalances} />}</Card>
         <Card title={t('nav.leave')} pad={false}>{!data.leaveRequests.length ? <Empty /> : <DataTable dense cols={[{ key: 't', label: t('f.leaveTypeId'), render: (r: any) => r.leaveType.name }, { key: 's', label: t('c.from'), render: (r: any) => fmt.date(r.startDate) }, { key: 'e', label: t('c.to'), render: (r: any) => fmt.date(r.endDate) }, { key: 'days', label: t('f.days'), align: 'end' }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> }]} rows={data.leaveRequests} />}</Card>
@@ -140,4 +143,22 @@ export default function EmployeeProfile() {
       </Drawer>
     </Guard>
   );
+}
+
+function LeaveSummary({ id, perMonth }: { id: string; perMonth: number | null }) {
+  const { t, fmt } = useI18n();
+  const { data } = useFetch<any>('leave/summary', { employeeId: id });
+  const r = data?.rows?.[0];
+  if (!r) return null;
+  const n = (v: number) => fmt.num(v, 1);
+  return <Card className="mb-4" title={`${t('p.leave.balances')} — ${data.leaveType?.name ?? ''}`}>
+    <div className="grid grid-cols-2 gap-3 text-sm md:grid-cols-5">
+      <div><p className="text-xs text-slate-500">{t('f.leaveDaysPerMonth')}</p><p className="font-semibold text-navy">{n(r.perMonth)}{perMonth === null && <span className="ms-1 text-xs font-normal text-slate-400">({t('p.emp.default')})</span>}</p></div>
+      <div><p className="text-xs text-slate-500">{t('p.leave.reliquat')} {data.year - 2}</p><p className="font-semibold text-navy">{n(r.n2Remaining)}</p></div>
+      <div><p className="text-xs text-slate-500">{t('p.leave.prevYear')} {data.year - 1}</p><p className="font-semibold text-navy">{n(r.n1.earned)} − {n(r.n1.taken)} = {n(r.n1.remaining)}</p></div>
+      <div><p className="text-xs text-slate-500">{t('p.leave.curYear')} {data.year}</p><p className="font-semibold text-navy">{n(r.n.earned)} − {n(r.n.taken)} = {n(r.n.remaining)}</p></div>
+      <div className="rounded bg-pale p-2"><p className="text-xs text-slate-500">{t('p.leave.available')}</p><p className="text-lg font-bold text-navy">{n(r.total)}</p></div>
+    </div>
+    <p className="mt-2 text-xs text-slate-500">{t('p.emp.leaveEditHint')}</p>
+  </Card>;
 }

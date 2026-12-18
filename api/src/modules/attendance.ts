@@ -18,7 +18,8 @@ const RecordEvent = z.object({
   date: zDate, type: z.enum(EVENT_TYPES), time: hm.optional(), endTime: hm.optional(), notes: z.string().max(1000).optional(),
 });
 const Observation = z.object({ postId: z.string().uuid().nullable().optional(), observedAt: z.string().optional(), notes: z.string().max(2000).optional() });
-const ReplacementDto = z.object({ assignmentId: z.string().uuid(), replacementEmployeeId: z.string().uuid(), start: hm.optional(), end: hm.optional(), notes: z.string().max(1000).optional() });
+const ReplacementDto = z.object({ assignmentId: z.string().uuid(), replacementEmployeeId: z.string().uuid(), start: hm.optional(), end: hm.optional(), notes: z.string().max(1000).optional(), afterEvacuation: z.boolean().optional() });
+const Validate = z.object({ assignmentIds: z.array(z.string().uuid()).min(1).max(500) });
 const Range = z.object({ from: zDate, to: zDate });
 
 /** Resolve a local HH:MM to an instant, attaching it to the right calendar day for night shifts. */
@@ -160,6 +161,17 @@ export class AttendanceService {
   }
 
   /** Replacement = separate linked facts: original absence is kept (created if missing), replacement presence is a new event. */
+  /** Controller confirms presence (planned arrival) for shifts already started that have no record yet. */
+  async validate(ctx: Ctx, body: unknown) {
+    const { assignmentIds } = parse(Validate, body);
+    const now = new Date();
+    const rows = await ctx.db.scheduleAssignment.findMany({ where: { id: { in: assignmentIds }, status: { not: 'CANCELLED' }, startAt: { lte: now }, employee: employeeScope(ctx.user) }, include: { events: { where: { status: { notIn: ['SUPERSEDED', 'REJECTED'] } }, select: { id: true } } } });
+    const todo = rows.filter((a) => !a.events.length);
+    if (todo.length) await ctx.db.attendanceEvent.createMany({ data: todo.map((a) => ({ employeeId: a.employeeId, assignmentId: a.id, date: a.date, type: 'ARRIVAL', actualTime: a.startAt, source: 'CONTROLLER', notes: 'Présence validée par le contrôleur', createdBy: ctx.user.name })) });
+    await this.audit.log(ctx, 'VALIDATE_PRESENCE', 'attendanceEvent', null, null, { validated: todo.length, requested: assignmentIds.length });
+    return { validated: todo.length, skipped: assignmentIds.length - todo.length };
+  }
+
   async replace(ctx: Ctx, body: unknown) {
     const dto = parse(ReplacementDto, body);
     const a = await ctx.db.scheduleAssignment.findUnique({ where: { id: dto.assignmentId } });
@@ -171,13 +183,14 @@ export class AttendanceService {
     const result = await ctx.db.$transaction(async (tx) => {
       const key = `${a.employeeId}|${date}|${a.id}`;
       let absence = await tx.absence.findUnique({ where: { dedupKey: key } });
-      if (!absence) {
+      // after an evacuation the agent worked until the evacuation time: no absence for the whole shift
+      if (!absence && !dto.afterEvacuation) {
         const ev = await tx.attendanceEvent.create({ data: { employeeId: a.employeeId, assignmentId: a.id, date: a.date, type: 'ABSENCE_OBSERVED', source: 'CONTROLLER', notes: 'Absence constatée lors du remplacement', createdBy: ctx.user.name } });
         absence = await tx.absence.create({ data: { employeeId: a.employeeId, date: a.date, endDate: a.date, hours: minutesBetween(a.startAt, a.endAt) / 60, source: 'CONTROLLER', assignmentId: a.id, attendanceEventId: ev.id, status: 'OBSERVED', dedupKey: key, createdBy: ctx.user.name } });
       }
-      const rep = await tx.replacement.create({ data: { absenceId: absence.id, assignmentId: a.id, replacementEmployeeId: dto.replacementEmployeeId, actualStart: start, actualEnd: end, notes: dto.notes, createdBy: ctx.user.name } });
+      const rep = await tx.replacement.create({ data: { absenceId: absence?.id ?? null, assignmentId: a.id, replacementEmployeeId: dto.replacementEmployeeId, actualStart: start, actualEnd: end, notes: dto.notes, createdBy: ctx.user.name } });
       const presence = await tx.attendanceEvent.create({ data: { employeeId: dto.replacementEmployeeId, assignmentId: null, date: a.date, type: 'REPLACEMENT_PRESENCE', actualTime: start, endTime: end, source: 'CONTROLLER', replacementId: rep.id, notes: `Remplacement poste ${a.postId ?? ''}`, createdBy: ctx.user.name } });
-      return { replacement: rep, absenceId: absence.id, presenceEventId: presence.id };
+      return { replacement: rep, absenceId: absence?.id ?? null, presenceEventId: presence.id };
     });
     await this.audit.log(ctx, 'RECORD_REPLACEMENT', 'replacement', result.replacement.id, null, dto);
     return serialize(result, DATE_ONLY);
@@ -232,7 +245,7 @@ export class AttendanceService {
       const live = a.events.filter((e) => e.status !== 'SUPERSEDED' && e.status !== 'REJECTED');
       const who = `${a.employee.matricule} ${a.employee.lastName}`;
       // with presumed presence, a shift without any record is simply 'worked as planned'
-      if (!live.length && !a.absences.length) { if (presume) continue; add('NO_CONTROL', a.date, `${who}: planned shift without any control record`, a.employeeId, a.id); continue; }
+      if (!live.length && !a.absences.length) { add('NO_CONTROL', a.date, `${who}: planned shift without any control record`, a.employeeId, a.id); continue; }
       const hasArr = live.some((e) => e.type === 'ARRIVAL' || e.type === 'LATE_ARRIVAL');
       const hasDep = live.some((e) => e.type === 'DEPARTURE' || (e.type === 'EVACUATION' && e.endTime));
       const absent = live.some((e) => e.type === 'ABSENCE_OBSERVED');
@@ -278,10 +291,10 @@ export class AttendanceService {
   }
 }
 
-/** Monday (local calendar date) of the week containing the given YYYY-MM-DD. */
-export function mondayOf(date: string) {
+/** Saturday (local calendar date) starting the week (Saturday → Friday, client rule) that contains the given YYYY-MM-DD. */
+export function weekStartOf(date: string) {
   const x = d(date);
-  return addDays(x, 1 - (x.getUTCDay() || 7));
+  return addDays(x, -((x.getUTCDay() + 1) % 7));
 }
 
 /** Weekly overtime split (client rule): beyond the weekly threshold, the first tier1 minutes at +25 %, the rest at +50 %. */
@@ -292,21 +305,21 @@ export function weeklyOvertimeSplit(actualMinutes: number, thresholdMinutes = 48
 }
 
 /**
- * Overtime per employee and calendar week (Monday–Sunday): worked time (presumed presence + recorded exceptions + replacements)
- * beyond overtime.weeklyThresholdHours (48 h). One record per employee-week (dedup W|employee|monday); validated records are never overwritten.
+ * Overtime per employee and week (Saturday–Friday): worked time (presumed presence + recorded exceptions + replacements)
+ * beyond overtime.weeklyThresholdHours (48 h). One record per employee-week (dedup W|employee|saturday); validated records are never overwritten.
  */
 export async function calculateOvertime(db: TenantDb, from: string, to: string, onDone?: (n: number) => Promise<void>) {
   const threshold = (await getSetting(db, 'overtime.weeklyThresholdHours', 48)) * 60;
   const tier1Max = (await getSetting(db, 'overtime.tier1Hours', 8)) * 60;
   const minimum = await getSetting(db, 'overtime.minimumMinutes', 15);
   const presume = await getSetting(db, 'attendance.presumePresent', true);
-  const wFrom = mondayOf(from), wTo = addDays(mondayOf(to), 6);
+  const wFrom = weekStartOf(from), wTo = addDays(weekStartOf(to), 6);
   const now = new Date();
   const assigns = await db.scheduleAssignment.findMany({ where: { date: { gte: wFrom, lte: wTo }, status: { not: 'CANCELLED' } }, include: { events: true } });
   const presences = await db.attendanceEvent.findMany({ where: { type: 'REPLACEMENT_PRESENCE', date: { gte: wFrom, lte: wTo }, actualTime: { not: null }, endTime: { not: null }, status: { notIn: ['SUPERSEDED', 'REJECTED'] } } });
   const weeks = new Map<string, { employeeId: string; monday: Date; planned: number; actual: number; replacement: boolean; assignmentId?: string }>();
   const get = (employeeId: string, date: Date) => {
-    const monday = mondayOf(ymd(date));
+    const monday = weekStartOf(ymd(date));
     const k = `${employeeId}|${ymd(monday)}`;
     if (!weeks.has(k)) weeks.set(k, { employeeId, monday, planned: 0, actual: 0, replacement: false });
     return weeks.get(k)!;
@@ -323,8 +336,8 @@ export async function calculateOvertime(db: TenantDb, from: string, to: string, 
     g.actual += minutesBetween(e.actualTime!, e.endTime!);
     g.replacement = true;
   }
-  // legacy per-day records not yet submitted are replaced by the weekly calculation
-  await db.overtime.deleteMany({ where: { date: { gte: wFrom, lte: wTo }, status: 'CALCULATED', NOT: { dedupKey: { startsWith: 'W|' } } } });
+  // records not yet submitted (legacy per-day, or weeks computed with another week start) are recomputed from scratch
+  await db.overtime.deleteMany({ where: { date: { gte: wFrom, lte: wTo }, status: 'CALCULATED' } });
   let n = 0;
   for (const g of weeks.values()) {
     const dedupKey = `W|${g.employeeId}|${ymd(g.monday)}`;
@@ -348,6 +361,7 @@ export class AttendanceController {
   @Get('day') @Perm('attendance.view') day(@C() ctx: Ctx, @Query('date') date: string, @Query('siteId') siteId?: string, @Query('postId') postId?: string) { return this.svc.day(ctx, date, siteId, postId); }
   @Post('observations') @Perm('attendance.create') obs(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.observation(ctx, b); }
   @Post('events') @Perm('attendance.create') record(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.record(ctx, b); }
+  @Post('validate') @Perm('attendance.create') validate(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.validate(ctx, b); }
   @Post('replacements') @Perm('attendance.create') replace(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.replace(ctx, b); }
   @Post('replacements/:id/times') @Perm('attendance.create') times(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.completeReplacement(ctx, id, b); }
   @Post('device/:provider') @Perm('attendance.create') device(@C() ctx: Ctx, @Param('provider') p: string, @Body() b: unknown) { return this.svc.deviceImport(ctx, p, b); }

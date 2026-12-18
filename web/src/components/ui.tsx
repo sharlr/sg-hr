@@ -189,13 +189,16 @@ export function Pager({ page, pageSize, total, onPage }: { page: number; pageSiz
 // ── Drawer / Modal ──
 export function Drawer({ open, onClose, title, children, footer, wide }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Callers pass a new onClose each render: keep it in a ref so the effect (and the focus) runs only when the drawer opens.
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const h = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const h = (e: KeyboardEvent) => e.key === 'Escape' && close.current();
     document.addEventListener('keydown', h);
     ref.current?.focus();
     return () => document.removeEventListener('keydown', h);
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true">

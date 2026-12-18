@@ -6,7 +6,7 @@ import { useI18n } from '@/lib/i18n';
 import { useFetch } from '@/lib/hooks';
 import { Button, Card, Checkbox, Col, DataTable, Denied, Drawer, Empty, ErrorState, Field, Input, Loading, Pager, Select, StatusBadge, Textarea, useToast } from './ui';
 
-export interface FieldDef { name: string; type: string; required?: boolean; options?: string[]; ref?: string; list?: boolean; filter?: boolean; readOnly?: boolean; createOnly?: boolean; default?: unknown; min?: number; max?: number }
+export interface FieldDef { name: string; type: string; required?: boolean; options?: string[]; ref?: string; list?: boolean; filter?: boolean; readOnly?: boolean; createOnly?: boolean; default?: unknown; min?: number; max?: number; choiceList?: string }
 export interface ResourceMeta { name: string; module: string; title: string[]; can: { view: boolean; create: boolean; update: boolean; delete: boolean; export: boolean }; remove: string | false; fields: FieldDef[] }
 
 let metaCache: Promise<ResourceMeta[]> | null = null;
@@ -42,12 +42,36 @@ export function RefSelect({ resource, value, onChange, disabled, placeholder, ex
   );
 }
 
+let choicesCache: Promise<Record<string, string[]>> | null = null;
+/** Drop-down lists (Administration › Listes de choix), loaded once per page load. */
+export function useChoices() {
+  const [c, setC] = useState<Record<string, string[]>>({});
+  useEffect(() => { (choicesCache ??= api.get<Record<string, string[]>>('choices').catch(() => { choicesCache = null; return {}; })).then(setC); }, []);
+  return c;
+}
+const splitChoices = (v: unknown) => (typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : []);
+
+/** One value (select) or several values (toggle chips) from an editable list; values outside the list are kept and shown. */
+export function ChoiceInput({ list, value, onChange, multi, disabled }: { list: string; value: unknown; onChange: (v: string | null) => void; multi?: boolean; disabled?: boolean }) {
+  const { t } = useI18n();
+  const opts = useChoices()[list] ?? [];
+  const cur = splitChoices(value);
+  if (!multi) {
+    const v = typeof value === 'string' ? value : '';
+    return <Select value={v} disabled={disabled} placeholder={t('c.select')} onChange={(e) => onChange(e.target.value || null)} options={[...(v && !opts.includes(v) ? [v] : []), ...opts].map((o) => ({ value: o, label: o }))} />;
+  }
+  const all = [...opts, ...cur.filter((x) => !opts.includes(x))];
+  const toggle = (o: string) => { const next = cur.includes(o) ? cur.filter((x) => x !== o) : [...cur, o]; onChange(next.length ? next.join(', ') : null); };
+  return <div className="flex flex-wrap gap-1.5">{all.map((o) => <button key={o} type="button" disabled={disabled} aria-pressed={cur.includes(o)} onClick={() => toggle(o)} className={`rounded-full border px-2.5 py-1 text-xs ${cur.includes(o) ? 'border-teal-600 bg-teal-50 font-medium text-teal-800' : 'border-slate-200 bg-white text-slate-600 hover:border-teal-600'}`}>{cur.includes(o) ? '✓ ' : ''}{o}</button>)}{!all.length && <span className="text-xs text-slate-400">—</span>}</div>;
+}
+
 export function FieldInput({ f, value, onChange, disabled }: { f: FieldDef; value: unknown; onChange: (v: unknown) => void; disabled?: boolean }) {
   const { t } = useI18n();
   const v = value === null || value === undefined ? '' : value;
   switch (f.type) {
     case 'boolean': return <Checkbox label={t(`f.${f.name}`)} checked={!!value} onChange={onChange} disabled={disabled} />;
     case 'enum': return <Select value={String(v)} disabled={disabled} onChange={(e) => onChange(e.target.value || null)} placeholder={t('c.select')} options={(f.options ?? []).map((o) => ({ value: o, label: t(`e.${o}`) }))} />;
+    case 'choice': case 'choices': return <ChoiceInput list={f.choiceList!} multi={f.type === 'choices'} value={value} onChange={onChange} disabled={disabled} />;
     case 'ref': return <RefSelect resource={f.ref!} value={(value as string) ?? null} onChange={onChange} disabled={disabled} />;
     case 'text': return <Textarea value={String(v)} disabled={disabled} onChange={(e) => onChange(e.target.value)} />;
     case 'json': return <Textarea value={typeof v === 'string' ? v : JSON.stringify(v, null, 2)} disabled={disabled} onChange={(e) => { try { onChange(JSON.parse(e.target.value)); } catch { onChange(e.target.value); } }} className="font-mono text-xs" />;

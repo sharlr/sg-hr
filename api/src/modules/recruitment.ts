@@ -12,18 +12,24 @@ import { getSetting, nextSequence, notifyRoles } from './shared';
 
 /** Allowed status transitions of an application. */
 export const TRANSITIONS: Record<string, string[]> = {
+  // client workflow: dépôt → sélection dossier → entretien → tests écrits → formations (base, EPI, PS) → embauche
   RECEIVED: ['PRESELECTED', 'REJECTED', 'PENDING'],
   PENDING: ['PRESELECTED', 'REJECTED'],
   PRESELECTED: ['INTERVIEW', 'REJECTED', 'PENDING'],
-  INTERVIEW: ['EVALUATED', 'REJECTED', 'PENDING'],
-  EVALUATED: ['SELECTED', 'REJECTED', 'PENDING'],
-  SELECTED: ['APPROVED', 'REJECTED'],
+  INTERVIEW: ['WRITTEN_TEST', 'REJECTED', 'PENDING'],
+  WRITTEN_TEST: ['TRAINING', 'REJECTED', 'PENDING'],
+  TRAINING: ['HIRED', 'REJECTED', 'PENDING'],
+  // statuses of the previous workflow, kept so existing applications can move on
+  EVALUATED: ['WRITTEN_TEST', 'TRAINING', 'REJECTED', 'PENDING'],
+  SELECTED: ['TRAINING', 'APPROVED', 'REJECTED'],
   APPROVED: ['HIRED', 'REJECTED'],
   REJECTED: ['PENDING'],
   HIRED: [],
 };
 
 const Apply = z.object({ candidateId: z.string().uuid(), requisitionId: z.string().uuid().nullable().optional(), notes: z.string().optional() });
+export const TRAININGS = ['BASE', 'EPI', 'PS'] as const; // formation de base, équipements de protection individuelle, premiers secours
+const Progress = z.object({ testScore: z.coerce.number().int().min(0).max(20).nullable().optional(), testDate: zDate.nullable().optional(), trainings: z.object({ BASE: zDate.nullable().optional(), EPI: zDate.nullable().optional(), PS: zDate.nullable().optional() }).optional() });
 const Transition = z.object({ to: z.string(), comment: z.string().max(2000).optional(), score: z.coerce.number().int().min(0).max(100).optional() });
 const Convert = z.object({
   companyId: z.string().uuid(), establishmentId: z.string().uuid(), departmentId: z.string().uuid().nullable().optional(),
@@ -74,11 +80,22 @@ export class RecruitmentService {
   async pipeline(ctx: Ctx, requisitionId?: string) {
     const rows = await ctx.db.application.findMany({
       where: requisitionId ? { requisitionId } : {},
-      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true, education: true, languages: true, drivingLicense: true, availability: true, source: true, notes: true } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
+      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true, education: true, languages: true, drivingLicense: true, availability: true, source: true, notes: true, gender: true, birthDate: true, birthPlace: true, nationality: true, maritalStatus: true, idNumber: true, jobSeekerNumber: true, address: true } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
       orderBy: { updatedAt: 'desc' },
       take: 500,
     });
     return serialize(rows, DATE_ONLY);
+  }
+
+  /** Written test result and training completion dates. */
+  async progress(ctx: Ctx, id: string, body: unknown) {
+    const dto = parse(Progress, body);
+    const a = await ctx.db.application.findUnique({ where: { id } });
+    if (!a) throw notFound('Application');
+    const trainings = dto.trainings ? { ...((a.trainings ?? {}) as object), ...dto.trainings } : undefined;
+    const u = await ctx.db.application.update({ where: { id }, data: { ...(dto.testScore !== undefined ? { testScore: dto.testScore } : {}), ...(dto.testDate !== undefined ? { testDate: dto.testDate ? d(dto.testDate) : null } : {}), ...(trainings ? { trainings } : {}) } });
+    await this.audit.log(ctx, 'UPDATE', 'application', id, { testScore: a.testScore, trainings: a.trainings }, dto);
+    return serialize(u, DATE_ONLY);
   }
 
   /** Approved candidate → employee + contract + onboarding, in one transaction, without re-keying. */
@@ -86,7 +103,11 @@ export class RecruitmentService {
     const dto = parse(Convert, body);
     const app = await ctx.db.application.findUnique({ where: { id: applicationId }, include: { candidate: true } });
     if (!app) throw notFound('Application');
-    if (app.status !== 'APPROVED') throw new DomainError('NOT_APPROVED', 'Only an approved candidate can be converted', 409);
+    if (app.status === 'TRAINING') {
+      const done = (app.trainings ?? {}) as Record<string, string | null>;
+      const missing = TRAININGS.filter((k) => !done[k]);
+      if (missing.length) throw new DomainError('TRAININGS_MISSING', `Formations non terminées : ${missing.join(', ')}`, 409, { missing });
+    } else if (app.status !== 'APPROVED') throw new DomainError('NOT_APPROVED', 'Only a candidate who completed the trainings (or an approved one) can be hired', 409);
     const c = app.candidate;
     const exists = await ctx.db.employee.findUnique({ where: { candidateId: c.id } });
     if (exists) throw new DomainError('ALREADY_CONVERTED', `Candidate already converted (${exists.matricule})`, 409);
@@ -98,9 +119,10 @@ export class RecruitmentService {
     const result = await ctx.db.$transaction(async (tx) => {
       const emp = await this.employees.create(ctx, {
         lastName: c.lastName, firstName: c.firstName, gender: c.gender ?? undefined, birthDate: c.birthDate ? ymd(c.birthDate) : undefined, birthPlace: c.birthPlace ?? undefined,
-        nationality: c.nationality ?? undefined, email: c.email ?? undefined, phone: c.phone ?? undefined, address: c.address ?? undefined,
+        nationality: c.nationality ?? undefined, email: c.email ?? undefined, phone: c.phone ?? undefined, address: c.address ?? undefined, maritalStatus: (c.maritalStatus as never) ?? undefined,
+        educationLevel: c.education ?? undefined, languages: c.languages ?? undefined, drivingLicense: c.drivingLicense ?? undefined,
         companyId: dto.companyId, establishmentId: dto.establishmentId, departmentId: dto.departmentId, positionId: dto.positionId, categoryId: dto.categoryId, managerId: dto.managerId,
-        hireDate: dto.startDate, baseSalary: dto.baseSalary, bankName: dto.bankName, bankAccount: dto.bankAccount, idDocType: dto.idDocType, idDocNumber: dto.idDocNumber,
+        hireDate: dto.startDate, baseSalary: dto.baseSalary, bankName: dto.bankName, bankAccount: dto.bankAccount, idDocType: dto.idDocType ?? (c.idNumber ? 'CNI' : undefined), idDocNumber: dto.idDocNumber ?? c.idNumber ?? undefined,
       }, { tx, allowDuplicate: false, candidateId: c.id });
       const n = await nextSequence(tx, 'contract');
       const contract = await tx.contract.create({
@@ -111,7 +133,7 @@ export class RecruitmentService {
       });
       await tx.onboardingTask.createMany({ data: tasks.map((title, idx) => ({ employeeId: emp.id, title, dueDate: addDays(d(dto.startDate), idx < 2 ? 0 : 7) })) });
       await tx.candidate.update({ where: { id: c.id }, data: { status: 'HIRED' } });
-      await tx.application.update({ where: { id: applicationId }, data: { status: 'HIRED', history: { create: { fromStatus: 'APPROVED', toStatus: 'HIRED', comment: `Employee ${emp.matricule}`, by: ctx.user.name } } } });
+      await tx.application.update({ where: { id: applicationId }, data: { status: 'HIRED', history: { create: { fromStatus: app.status, toStatus: 'HIRED', comment: `Employee ${emp.matricule}`, by: ctx.user.name } } } });
       await tx.document.updateMany({ where: { ownerType: 'CANDIDATE', ownerId: c.id }, data: { employeeId: emp.id } });
       return { employeeId: emp.id, matricule: emp.matricule, contractId: contract.id, contractRef: contract.reference };
     });
@@ -129,6 +151,7 @@ export class RecruitmentController {
   @Get('transitions') @Perm('recruitment.view') transitions() { return TRANSITIONS; }
   @Post('applications') @Perm('recruitment.create') apply(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.apply(ctx, b); }
   @Post('applications/:id/transition') @Perm('recruitment.update') transition(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.transition(ctx, id, b); }
+  @Post('applications/:id/progress') @Perm('recruitment.update') progress(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.progress(ctx, id, b); }
   @Post('applications/:id/convert') @Perm('recruitment.validate') convert(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.svc.convert(ctx, id, b); }
   @Post('interviews/:id/invite') @Perm('recruitment.update') invite(@C() ctx: Ctx, @Param('id') id: string) { return this.svc.invite(ctx, id); }
 }

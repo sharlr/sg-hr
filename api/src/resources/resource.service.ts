@@ -41,6 +41,7 @@ export function serialize(v: unknown, dateOnly?: Set<string>, key?: string): unk
 export const DATE_ONLY = new Set([
   'birthDate', 'idDocExpiry', 'hireDate', 'exitDate', 'effectiveDate', 'startDate', 'endDate', 'probationEndDate', 'newEndDate', 'date',
   'noticeDate', 'openedAt', 'dueDate', 'validFrom', 'validTo', 'effectiveFrom', 'effectiveTo', 'issuedAt', 'expiresAt', 'assessedAt',
+  'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry', 'testDate',
 ]);
 
 @Injectable()
@@ -153,7 +154,7 @@ export class ResourceService {
     let z0: ZodTypeAny;
     switch (f.type) {
       case 'int': z0 = z.coerce.number().int(); if (f.min !== undefined) z0 = (z0 as z.ZodNumber).min(f.min); if (f.max !== undefined) z0 = (z0 as z.ZodNumber).max(f.max); break;
-      case 'decimal': case 'money': z0 = z.coerce.number(); break;
+      case 'decimal': case 'money': z0 = z.coerce.number(); if (f.min !== undefined) z0 = (z0 as z.ZodNumber).min(f.min); break;
       case 'percent': z0 = z.coerce.number().min(0).max(1); break;
       case 'boolean': z0 = z.boolean(); break;
       case 'date': z0 = z.string().regex(/^\d{4}-\d{2}-\d{2}$/); break;

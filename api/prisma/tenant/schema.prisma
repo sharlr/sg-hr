@@ -297,6 +297,13 @@ model Employee {
   drivingLicense  String?
   weaponPermitNumber String?
   weaponPermitExpiry DateTime?          @db.Date
+  motherName            String?
+  cnssCardNumber        String?
+  residencePermitNumber String?
+  residencePermitExpiry DateTime?          @db.Date
+  workPermitNumber      String?
+  workPermitExpiry      DateTime?          @db.Date
+  drivingLicenseExpiry  DateTime?          @db.Date
   leaveDaysPerMonth Decimal?            @db.Decimal(6, 2) // overrides the leave type accrual for this employee
   payrollTemplateId String?
   payrollTemplate PayrollTemplate?      @relation(fields: [payrollTemplateId], references: [id])
@@ -485,6 +492,9 @@ model Candidate {
   languages       String?
   drivingLicense  String?
   availability    String?
+  maritalStatus   String?
+  idNumber        String?
+  jobSeekerNumber String?
   expectedSalary  Decimal?      @db.Decimal(14, 2)
   notes           String?
   status          String        @default("ACTIVE") // ACTIVE, HIRED, ARCHIVED
@@ -504,6 +514,9 @@ model Application {
   status        String          @default("RECEIVED") // RECEIVED, PRESELECTED, INTERVIEW, EVALUATED, SELECTED, APPROVED, REJECTED, PENDING, HIRED
   ownerUserId   String?
   score         Int?
+  testScore     Int?
+  testDate      DateTime?       @db.Date
+  trainings     Json? // { BASE: "YYYY-MM-DD" | null, EPI: …, PS: … }
   notes         String?
   decidedAt     DateTime?
   createdAt     DateTime        @default(now())
@@ -623,7 +636,7 @@ model StaffingRequirement {
   weekdays  Int[]        @default([1, 2, 3, 4, 5, 6, 7])
   startTime String
   endTime   String
-  headcount Int
+  headcount Decimal      @db.Decimal(5, 2)
   periodLabel String? // business period (e.g. Ramadan, high season)
   active    Boolean      @default(true)
   createdAt DateTime     @default(now())
@@ -1385,4 +1398,16 @@ model LoanRepayment {
   createdAt DateTime     @default(now())
 
   @@unique([loanId, periodId])
+}
+
+
+/// Values of the drop-down lists (education, languages, licence categories, skills, nationalities…), editable per organisation.
+model ChoiceItem {
+  id        String  @id @default(uuid())
+  list      String
+  value     String
+  sortOrder Int     @default(0)
+  active    Boolean @default(true)
+
+  @@unique([list, value])
 }

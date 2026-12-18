@@ -2,13 +2,16 @@ import type { Ctx } from '../common/context';
 
 export type FieldType =
   | 'string' | 'text' | 'email' | 'int' | 'decimal' | 'percent' | 'money' | 'boolean' | 'date' | 'datetime' | 'time' | 'color'
-  | 'enum' | 'ref' | 'strings' | 'ints' | 'json';
+  | 'enum' | 'ref' | 'strings' | 'ints' | 'json'
+  /** value(s) picked from an editable drop-down list (ChoiceItem.list = choiceList); stored as text, several values joined by ', ' */
+  | 'choice' | 'choices';
 
 export interface FieldDef {
   name: string;
   type: FieldType;
   required?: boolean;
   options?: string[];
+  choiceList?: string;
   /** referenced resource name (for type 'ref') */
   ref?: string;
   /** Prisma relation name used to include the label (defaults to name without trailing Id) */

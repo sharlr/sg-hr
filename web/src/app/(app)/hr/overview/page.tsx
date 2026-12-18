@@ -13,6 +13,7 @@ export default function Page() {
   const dash = useFetch<any>('reports/dashboard', { asOf: todayStr() });
   const alerts = useFetch<any>(can('contracts.view') ? 'contracts/alerts' : null, { days: 30 });
   const leave = useFetch<any>(can('leave.view') ? 'leave/requests' : null, { status: 'REQUESTED' });
+  const docs = useFetch<any[]>('employees/expiring-documents', { days: 60 });
   const certs = useFetch<any[]>(can('training.view') ? 'training/expiring' : null, { days: 60 });
   if (dash.loading && !dash.data) return <Loading />;
   const d = dash.data;
@@ -26,6 +27,7 @@ export default function Page() {
         <Kpi label={t('e.NONE')} value={fmt.num(d.hr.contractTypes.NONE ?? 0)} tone={d.hr.contractTypes.NONE ? 'crit' : undefined} href="/hr/contracts" />
         <Kpi label={t('k.hires')} value={fmt.num(d.hr.hires)} /><Kpi label={t('k.exits')} value={fmt.num(d.hr.exits)} />
       </div>}
+      <Card className="mb-4" title={`${t('p.emp.docsExpiring')} (${docs.data?.length ?? 0})`} pad={false}>{!docs.data?.length ? <Empty /> : <DataTable dense rows={docs.data.slice(0, 30).map((r: any, i: number) => ({ ...r, id: i }))} cols={[{ key: 'e', label: t('c.employee'), render: (r: any) => emp(r.employee) }, { key: 'k', label: t('f.type'), render: (r: any) => t(`e.${r.kind}`) }, { key: 'n', label: 'N°', render: (r: any) => r.number ?? '—' }, { key: 'x', label: t('f.expiresAt'), render: (r: any) => <span className={r.expired ? 'font-semibold text-crit-600' : 'text-amber-700'}>{fmt.date(r.expiresAt)}{r.expired ? ` — ${t('p.emp.expired')}` : ''}</span> }]} />}</Card>
       <div className="grid gap-4 xl:grid-cols-3">
         {d && <Card title={t('ch.byEst')}><HBars data={d.hr.byEstablishment} /></Card>}
         {d && <Card title={t('ch.contracts')}><Donut data={Object.entries(d.hr.contractTypes as Record<string, number>).filter(([, v]) => v > 0).map(([k, v]) => ({ name: t(`e.${k}`), value: v }))} /></Card>}

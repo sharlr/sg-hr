@@ -2,7 +2,8 @@
 import { Prisma, PayrollRubric } from '../generated/tenant';
 import { computePayslip, progressiveTax, loanDue, loanRemaining } from '../src/modules/payroll-engine';
 import { projectSchedule } from '../src/modules/loans';
-import { compare, nightMinutes, weeklyOvertimeSplit, mondayOf } from '../src/modules/attendance';
+import { compare, nightMinutes, weeklyOvertimeSplit, weekStartOf } from '../src/modules/attendance';
+import { planCycle, slotHours } from '../src/modules/planning';
 import { localToUtc, utcToLocalHm, tzOffsetMinutes } from '../src/common/dates';
 
 const D = (n: number | null) => (n === null ? null : new Prisma.Decimal(n));
@@ -133,9 +134,23 @@ describe('client feedback rules', () => {
     expect(weeklyOvertimeSplit(50 * 60)).toEqual({ excess: 120, tier1: 120, tier2: 0 });
     expect(weeklyOvertimeSplit(40 * 60)).toEqual({ excess: 0, tier1: 0, tier2: 0 });
   });
-  it('weeks start on Monday', () => {
-    expect(mondayOf('2026-12-13').toISOString().slice(0, 10)).toBe('2026-12-07'); // Sunday
-    expect(mondayOf('2026-12-14').toISOString().slice(0, 10)).toBe('2026-12-14'); // Monday
+  it('weeks run Saturday → Friday', () => {
+    expect(weekStartOf('2026-12-12').toISOString().slice(0, 10)).toBe('2026-12-12'); // Saturday
+    expect(weekStartOf('2026-12-13').toISOString().slice(0, 10)).toBe('2026-12-12'); // Sunday
+    expect(weekStartOf('2026-12-18').toISOString().slice(0, 10)).toBe('2026-12-12'); // Friday
+    expect(weekStartOf('2026-12-19').toISOString().slice(0, 10)).toBe('2026-12-19'); // next Saturday
+  });
+  it('H24 7/7 rotation: 3 full-timers (2M 2S 2N 1R) + 1 relief cover every shift every day', () => {
+    const pattern = ['M8', 'M8', 'S8', 'S8', 'N8', 'N8', 'REST'];
+    const { shifts, uncovered } = planCycle(pattern, 3, 14, 0, 2, true);
+    expect(uncovered).toEqual([]);
+    for (let k = 0; k < 14; k++) expect(shifts.filter((s) => s.k === k).map((s) => s.code).sort()).toEqual(['M8', 'N8', 'S8']);
+    expect(shifts.filter((s) => s.who === -1)).toHaveLength(6); // relief works 3 days a week (the 0.5 agent)
+    for (const who of [0, 1, 2]) expect(shifts.filter((s) => s.who === who && s.k < 7)).toHaveLength(6);
+  });
+  it('FTE of a post: H24 7/7 = 168 h / 48 h = 3.5', () => {
+    expect(slotHours('06:00', '14:00') + slotHours('14:00', '22:00') + slotHours('22:00', '06:00')).toBe(24);
+    expect((slotHours('06:00', '06:00') * 7) / 48).toBe(3.5);
   });
   it('loans: instalment capped by balance, full balance on departure', () => {
     expect(loanRemaining({ principal: 100000, repayments: [{ amount: 30000 }, { amount: 25000 }] })).toBe(45000);

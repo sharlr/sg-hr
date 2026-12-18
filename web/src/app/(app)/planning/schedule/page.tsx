@@ -9,7 +9,8 @@ import { Badge, Button, Card, Checkbox, DataTable, Drawer, Empty, ErrorState, Fi
 import { RefSelect, ResourceView } from '@/components/resource';
 import { Guard } from '@/components/shell';
 
-const mondayOf = (s: string) => { const d = new Date(s + 'T00:00:00Z'); const w = d.getUTCDay() || 7; return addDaysStr(s, 1 - w); };
+// weeks run Saturday → Friday (client rule, same as the weekly overtime)
+const weekStartOf = (s: string) => addDaysStr(s, -((new Date(s + 'T00:00:00Z').getUTCDay() + 1) % 7));
 
 export default function Schedule() {
   const { t, fmt, dir } = useI18n();
@@ -20,7 +21,7 @@ export default function Schedule() {
   const [siteId, setSiteId] = useState('');
   const range = useMemo(() => {
     if (mode === 'day') return { from: anchor, to: anchor };
-    if (mode === 'week') { const m = mondayOf(anchor); return { from: m, to: addDaysStr(m, 6) }; }
+    if (mode === 'week') { const m = weekStartOf(anchor); return { from: m, to: addDaysStr(m, 6) }; }
     const s = anchor.slice(0, 8) + '01'; const e = new Date(Date.UTC(+anchor.slice(0, 4), +anchor.slice(5, 7), 0)).toISOString().slice(0, 10);
     return { from: s, to: e };
   }, [mode, anchor]);
@@ -46,11 +47,13 @@ export default function Schedule() {
       toast.error(e);
     }
   };
+  const preview = async () => { try { setTp({ ...tp, _preview: await api.post('planning/generate-cycle', { ...cycleBody(tp), dryRun: true }) }); } catch (e) { toast.error(e); } };
+  const cancelPlanned = async () => { const reason = prompt(`${t('p.plan.cancelPlanned')} — ${fmt.date(range.from)} → ${fmt.date(range.to)}\n${t('c.reason')} :`); if (!reason) return; try { const r = await api.post('planning/cancel-planned', { from: range.from, to: range.to, siteId: siteId || undefined, reason }); toast.push(`${t('c.done')} — ${r.cancelled}`); reload(); } catch (e) { toast.error(e); } };
   const runTool = async () => {
     try {
       if (tool === 'copy') { const r = await api.post('planning/copy', { fromStart: range.from, fromEnd: range.to, toStart: tp.toStart, siteId: siteId || undefined }); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
       if (tool === 'publish') { const r = await api.post('planning/publish', { from: range.from, to: range.to, siteId: siteId || undefined }); toast.push(`${t('e.PUBLISHED')}: ${r.published}`); }
-      if (tool === 'cycle') { const { mode, ...b } = tp; if (mode === 'fixed') delete b.cycleId; else { delete b.templateId; delete b.weekdays; } const r = await api.post('planning/generate-cycle', b); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
+      if (tool === 'cycle') { const r = await api.post('planning/generate-cycle', cycleBody(tp)); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}${r.uncovered?.length ? ` / ${t('p.plan.uncovered')} ${r.uncovered.length}` : ''}`, r.skipped.length || r.uncovered?.length ? 'warn' : 'ok'); }
       setTool(null); setTp({}); reload();
     } catch (e) { toast.error(e); }
   };
@@ -65,6 +68,7 @@ export default function Schedule() {
       <PageHeader title={t('nav.schedule')} crumbs={[{ label: t('nav.g.ops') }, { label: t('nav.schedule') }]} actions={can('planning.create') && <>
         <Button size="sm" icon={<Copy className="h-4 w-4" />} onClick={() => { setTool('copy'); setTp({ toStart: addDaysStr(range.from, days.length) }); }}>{t('p.plan.copy')}</Button>
 
+        {can('planning.update') && <Button size="sm" variant="ghost" onClick={cancelPlanned}>✗ {t('p.plan.cancelPlanned')}</Button>}
         {can('planning.validate') && <Button size="sm" variant="teal" icon={<Send className="h-4 w-4" />} onClick={() => setTool('publish')}>{t('p.plan.publish')}</Button>}
         <Button size="sm" icon={<Plus className="h-4 w-4" />} onClick={() => setForm({ date: anchor })}>{t('p.plan.addShift')}</Button>
         <Button size="sm" variant="primary" icon={<CalendarPlus className="h-4 w-4" />} onClick={openNew}>{t('p.plan.new')}</Button>
@@ -110,7 +114,7 @@ export default function Schedule() {
         </div>}
       </Drawer>
 
-      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cycle' ? t('p.plan.new') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={runTool}>{t('c.run')}</Button></>}>
+      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cycle' ? t('p.plan.new') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button>{tool === 'cycle' && <Button onClick={preview}>👁 {t('p.plan.preview')}</Button>}<Button variant="primary" disabled={tool === 'cycle' && !tp._preview} title={tool === 'cycle' && !tp._preview ? t('p.plan.previewFirst') : undefined} onClick={runTool}>{tool === 'cycle' ? t('p.plan.create') : t('c.run')}</Button></>}>
         <div className="space-y-3 text-sm">
           {tool === 'copy' && <><p>{t('c.from')} {fmt.date(range.from)} → {fmt.date(range.to)}{siteId && ` · ${t('f.siteId')}`}</p><Field label="Vers / Target start"><Input type="date" value={tp.toStart ?? ''} onChange={(e) => setTp({ ...tp, toStart: e.target.value })} /></Field><p className="text-xs text-slate-500">Les conflits (chevauchement, congés, limites légales) sont ignorés et listés.</p></>}
           {tool === 'publish' && <p>{t('p.plan.publish')} : {fmt.date(range.from)} → {fmt.date(range.to)}. Les salariés concernés sont notifiés.</p>}
@@ -132,11 +136,13 @@ function SwapList() {
 }
 
 const WD = ['p.plan.wd1', 'p.plan.wd2', 'p.plan.wd3', 'p.plan.wd4', 'p.plan.wd5', 'p.plan.wd6', 'p.plan.wd7'];
-function NewPlanning({ tp, setTp }: { tp: any; setTp: (v: any) => void }) {
-  const { t } = useI18n();
+function NewPlanning({ tp, setTp: rawSet }: { tp: any; setTp: (v: any) => void }) {
+  const { t, fmt } = useI18n();
+  const setTp = (v: any) => rawSet({ ...v, _preview: undefined });
   const [names, setNames] = useState<{ id: string; label: string }[]>([]);
   const ids: string[] = tp.employeeIds ?? [];
-  useEffect(() => { if (ids.length) api.get<any[]>('r/employees/options', { ids: ids.join(',') }).then(setNames).catch(() => undefined); else setNames([]); }, [ids.join(',')]);
+  const all = [...ids, ...(tp.reliefEmployeeId ? [tp.reliefEmployeeId] : [])];
+  useEffect(() => { if (all.length) api.get<any[]>('r/employees/options', { ids: all.join(',') }).then(setNames).catch(() => undefined); else setNames([]); }, [all.join(',')]);
   const fixed = tp.mode === 'fixed';
   return <>
     <p className="rounded-md bg-pale/70 p-2 text-xs text-navy">ℹ {t('p.plan.newHelp')}</p>
@@ -148,10 +154,29 @@ function NewPlanning({ tp, setTp }: { tp: any; setTp: (v: any) => void }) {
       <Field label={t('f.cycleId')} required><RefSelect resource="rotation-cycles" value={tp.cycleId} onChange={(v) => setTp({ ...tp, cycleId: v })} /></Field>
       <Field label="Décalage / Offset"><Input type="number" value={tp.offset} onChange={(e) => setTp({ ...tp, offset: Number(e.target.value) })} /></Field>
     </>}
+    {!fixed && <Field label={t('p.plan.relief')} hint={t('p.plan.reliefHint')}><RefSelect resource="employees" value={tp.reliefEmployeeId ?? null} onChange={(v) => setTp({ ...tp, reliefEmployeeId: v })} /></Field>}
     <Field label={t('f.postId')}><RefSelect resource="posts" value={tp.postId} onChange={(v) => setTp({ ...tp, postId: v })} /></Field>
     <Field label={t('p.plan.addAgents')} required><RefSelect resource="employees" value={null} onChange={(v) => v && setTp({ ...tp, employeeIds: [...new Set([...ids, v])] })} /></Field>
-    <div className="flex flex-wrap gap-1">{names.map((n) => <span key={n.id} className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-xs text-teal-800">{n.label}<button aria-label={t('c.delete')} onClick={() => setTp({ ...tp, employeeIds: ids.filter((x) => x !== n.id) })}><X className="h-3 w-3" /></button></span>)}</div>
+    <div className="flex flex-wrap gap-1">{names.filter((n) => ids.includes(n.id)).map((n) => <span key={n.id} className="inline-flex items-center gap-1 rounded-full bg-teal-50 px-2 py-0.5 text-xs text-teal-800">{n.label}<button aria-label={t('c.delete')} onClick={() => setTp({ ...tp, employeeIds: ids.filter((x) => x !== n.id) })}><X className="h-3 w-3" /></button></span>)}</div>
     <div className="grid grid-cols-2 gap-3"><Field label={t('c.from')}><Input type="date" value={tp.from} onChange={(e) => setTp({ ...tp, from: e.target.value })} /></Field><Field label={t('c.to')}><Input type="date" value={tp.to} onChange={(e) => setTp({ ...tp, to: e.target.value })} /></Field></div>
     <p className="text-xs text-slate-500">{t('p.plan.newAfter')}</p>
+    {tp._preview && <Preview data={tp._preview} names={names} />}
   </>;
+}
+
+const cycleBody = (tp: any) => { const { mode, _preview, ...b } = tp; if (mode === 'fixed') { delete b.cycleId; delete b.reliefEmployeeId; } else { delete b.templateId; delete b.weekdays; } return b; };
+
+/** Grid of the shifts the generator would create (nothing is written), conflicts in red. */
+function Preview({ data, names }: { data: any; names: { id: string; label: string }[] }) {
+  const { t, fmt } = useI18n();
+  const dates = [...new Set<string>(data.proposals.map((x: any) => x.date))].sort();
+  const emps = [...new Set<string>(data.proposals.map((x: any) => x.employeeId))];
+  const label = (id: string) => names.find((n) => n.id === id)?.label ?? id.slice(0, 8);
+  const bad = data.proposals.filter((x: any) => x.violations.length).length;
+  return <div className="rounded-md border border-slate-200">
+    <p className="border-b bg-pale/70 px-2 py-1.5 text-xs font-semibold text-navy">{t('p.plan.preview')} — {data.proposals.length} vacations{bad ? <span className="text-crit-600"> · {bad} {t('p.plan.conflicts')}</span> : ''}{data.uncovered.length ? <span className="text-amber-700"> · {data.uncovered.length} {t('p.plan.uncovered')}</span> : ''}</p>
+    <div className="max-h-80 overflow-auto"><table className="text-[11px]"><thead><tr><th className="sticky left-0 bg-white px-2 py-1 text-start">{t('c.employee')}</th>{dates.map((d) => <th key={d} className="px-1 py-1 font-normal text-slate-500">{fmt.date(d).slice(0, 5)}</th>)}</tr></thead>
+      <tbody>{emps.map((e) => <tr key={e} className="border-t"><td className="sticky left-0 whitespace-nowrap bg-white px-2 py-1">{label(e)}{data.proposals.some((x: any) => x.employeeId === e && x.relief) && <span className="ms-1 text-amber-700">({t('p.plan.reliefShort')})</span>}</td>
+        {dates.map((d) => { const x = data.proposals.find((y: any) => y.employeeId === e && y.date === d); return <td key={d} title={x ? `${x.start}–${x.end}${x.violations.length ? ' ⚠ ' + x.violations.join(', ') : ''}` : ''} className={`px-1 py-1 text-center ${x?.violations.length ? 'bg-red-50 font-semibold text-crit-600' : x ? 'text-navy' : 'text-slate-300'}`}>{x ? x.code : '·'}</td>; })}</tr>)}</tbody></table></div>
+  </div>;
 }

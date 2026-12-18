@@ -6,7 +6,7 @@ import { api } from '@/lib/api';
 import { useFetch, todayStr } from '@/lib/hooks';
 import { useSession } from '@/lib/session';
 import { Badge, Button, Card, Checkbox, Drawer, Empty, Field, Input, Loading, Select, StatusBadge, Textarea, useToast } from '@/components/ui';
-import { RefSelect } from '@/components/resource';
+import { ChoiceInput, RefSelect, ResourceView } from '@/components/resource';
 import { TabbedResources } from '@/components/tabbed';
 
 // 5 visible steps; each groups the detailed workflow statuses (the API still enforces the full workflow).
@@ -14,9 +14,11 @@ const STEPS: { key: string; statuses: string[] }[] = [
   { key: 'p.rec.s1', statuses: ['RECEIVED', 'PENDING'] },
   { key: 'p.rec.s2', statuses: ['PRESELECTED'] },
   { key: 'p.rec.s3', statuses: ['INTERVIEW', 'EVALUATED'] },
-  { key: 'p.rec.s4', statuses: ['SELECTED'] },
-  { key: 'p.rec.s5', statuses: ['APPROVED'] },
+  { key: 'p.rec.s4', statuses: ['WRITTEN_TEST'] },
+  { key: 'p.rec.s5', statuses: ['TRAINING', 'SELECTED', 'APPROVED'] },
 ];
+const TRAININGS = ['BASE', 'EPI', 'PS'];
+const trainingsDone = (a: any) => TRAININGS.every((k) => a.trainings?.[k]);
 const CLOSED = ['REJECTED', 'HIRED'];
 
 function Pipeline() {
@@ -29,6 +31,7 @@ function Pipeline() {
   const [conv, setConv] = useState<any>(null);
   const [comment, setComment] = useState('');
   const [newApp, setNewApp] = useState<any>(null);
+  const [dossier, setDossier] = useState(false);
   const [itv, setItv] = useState<any>(null);
   const [q, setQ] = useState('');
   const [showClosed, setShowClosed] = useState(false);
@@ -69,7 +72,8 @@ function Pipeline() {
         <Checkbox label={t('p.rec.showClosed')} checked={showClosed} onChange={setShowClosed} />
         <Button size="sm" variant="ghost" onClick={() => setHelp(!help)}>ⓘ {t('p.rec.how')}</Button>
         <span className="flex-1" />
-        {can('recruitment.create') && <Button variant="primary" onClick={() => setNewApp({})}>{t('c.new')} — {t('f.applicationId')}</Button>}
+        {can('recruitment.create') && <Button onClick={() => setNewApp({})}>{t('p.rec.existing')}</Button>}
+        {can('recruitment.create') && <Button variant="primary" onClick={() => setDossier(true)}>{t('p.rec.newDossier')}</Button>}
       </div>
       {help && <Card className="mb-3"><ol className="list-decimal space-y-1 ps-5 text-sm text-slate-700">{[1, 2, 3, 4, 5, 6].map((n) => <li key={n}>{t(`p.rec.h${n}`)}</li>)}</ol></Card>}
       <div className="flex gap-3 overflow-x-auto pb-2">
@@ -84,16 +88,17 @@ function Pipeline() {
             <Field label={t('c.comment')}><Textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} /></Field>
             <div className="mt-2 flex flex-wrap gap-2">
               {next.map((s) => <Button key={s} variant={s === 'APPROVED' ? 'teal' : 'primary'} onClick={() => move(s)}>✓ {t('p.rec.moveTo')} « {t(`e.${s}`)} »</Button>)}
-              {sel.status === 'APPROVED' && can('recruitment.validate') && <Button variant="primary" onClick={() => setConv({ startDate: todayStr(), weeklyHours: 48 })}>✓ {t('p.rec.hire')}</Button>}
+              {(sel.status === 'APPROVED' || sel.status === 'TRAINING') && can('recruitment.validate') && <Button variant="primary" disabled={sel.status === 'TRAINING' && !trainingsDone(sel)} title={sel.status === 'TRAINING' && !trainingsDone(sel) ? t('p.rec.trainingsFirst') : undefined} onClick={() => setConv({ startDate: todayStr(), weeklyHours: 48 })}>✓ {t('p.rec.hire')}</Button>}
               {['PRESELECTED', 'INTERVIEW'].includes(sel.status) && <Button onClick={() => setItv({ date: todayStr(), time: '09:00' })}>📅 {t('p.rec.planItv')}</Button>}
               {(tr.data?.[sel.status] ?? []).includes('PENDING') && <Button onClick={() => move('PENDING')}>⏸ {t('e.PENDING')}</Button>}
               {(tr.data?.[sel.status] ?? []).includes('REJECTED') && <Button variant="danger" onClick={() => move('REJECTED')}>✗ {t('p.rec.reject')}</Button>}
             </div>
           </Card>}
           {sel.status === 'REJECTED' && can('recruitment.update') && <Button onClick={() => move('PENDING')}>↺ {t('p.rec.reopen')}</Button>}
+          {['WRITTEN_TEST', 'TRAINING'].includes(sel.status) && <Progress a={sel} reload={reload} />}
           <Card title={t('p.rec.file')}>
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2 md:grid-cols-2">
-              {([['f.occupation', sel.candidate.occupation], ['f.experienceYears', sel.candidate.experienceYears], ['f.email', sel.candidate.email], ['f.phone', sel.candidate.phone], ['f.education', sel.candidate.education], ['f.languages', sel.candidate.languages], ['f.drivingLicense', sel.candidate.drivingLicense], ['f.availability', sel.candidate.availability], ['f.source', sel.candidate.source], ['f.requisitionId', sel.requisition ? `${sel.requisition.reference} — ${sel.requisition.title}` : null], ['f.score', sel.score]] as [string, any][]).map(([k, v]) => <div key={k}><dt className="text-xs text-slate-500">{t(k)}</dt><dd className="font-medium text-slate-800">{v ?? '—'}</dd></div>)}
+              {([['f.occupation', sel.candidate.occupation], ['f.experienceYears', sel.candidate.experienceYears], ['f.email', sel.candidate.email], ['f.phone', sel.candidate.phone], ['f.gender', sel.candidate.gender && t(`e.${sel.candidate.gender}`)], ['f.birthDate', fmt.date(sel.candidate.birthDate)], ['f.birthPlace', sel.candidate.birthPlace], ['f.nationality', sel.candidate.nationality], ['f.maritalStatus', sel.candidate.maritalStatus && t(`e.${sel.candidate.maritalStatus}`)], ['f.idNumber', sel.candidate.idNumber], ['f.jobSeekerNumber', sel.candidate.jobSeekerNumber], ['f.address', sel.candidate.address], ['f.testScore', sel.testScore !== null ? `${sel.testScore}/20` : null], ['f.education', sel.candidate.education], ['f.languages', sel.candidate.languages], ['f.drivingLicense', sel.candidate.drivingLicense], ['f.availability', sel.candidate.availability], ['f.source', sel.candidate.source], ['f.requisitionId', sel.requisition ? `${sel.requisition.reference} — ${sel.requisition.title}` : null], ['f.score', sel.score]] as [string, any][]).map(([k, v]) => <div key={k}><dt className="text-xs text-slate-500">{t(k)}</dt><dd className="font-medium text-slate-800">{v ?? '—'}</dd></div>)}
               <div className="md:col-span-2"><dt className="text-xs text-slate-500">{t('f.skills')}</dt><dd className="text-slate-800">{sel.candidate.skills ?? '—'}</dd></div>
               {sel.candidate.notes && <div className="md:col-span-2"><dt className="text-xs text-slate-500">{t('f.notes')}</dt><dd className="whitespace-pre-wrap text-slate-800">{sel.candidate.notes}</dd></div>}
             </dl>
@@ -105,6 +110,7 @@ function Pipeline() {
         </div>}
       </Drawer>
 
+      {dossier && <NewDossier onClose={() => setDossier(false)} onDone={() => { setDossier(false); reload(); }} />}
       <Drawer open={!!itv} onClose={() => setItv(null)} title={t('p.rec.planItv')} footer={<><Button onClick={() => setItv(null)}>{t('c.cancel')}</Button><Button variant="primary" disabled={!itv?.date || !itv?.time} onClick={saveItv}>{t('c.save')}</Button></>}>
         {itv && <div className="space-y-3">
           <div className="grid grid-cols-2 gap-3"><Field label={t('f.date')} required><Input type="date" value={itv.date} onChange={(e) => setItv({ ...itv, date: e.target.value })} /></Field><Field label={t('c.time')} required><Input type="time" value={itv.time} onChange={(e) => setItv({ ...itv, time: e.target.value })} /></Field></div>
@@ -128,6 +134,89 @@ function Pipeline() {
       </Drawer>
     </>
   );
+}
+
+function Progress({ a, reload }: { a: any; reload: () => void }) {
+  const { t } = useI18n();
+  const { can } = useSession();
+  const toast = useToast();
+  const save = async (body: any) => { try { await api.post(`recruitment/applications/${a.id}/progress`, body); toast.push(t('c.saved')); reload(); } catch (e) { toast.error(e); } };
+  const edit = can('recruitment.update');
+  if (a.status === 'WRITTEN_TEST') return <Card title={t('p.rec.s4')}>
+    <div className="grid grid-cols-2 gap-3">
+      <Field label={`${t('f.testScore')} /20`}><Input type="number" min={0} max={20} defaultValue={a.testScore ?? ''} disabled={!edit} onBlur={(e) => e.target.value !== String(a.testScore ?? '') && save({ testScore: e.target.value === '' ? null : Number(e.target.value) })} /></Field>
+      <Field label={t('f.date')}><Input type="date" defaultValue={a.testDate ?? ''} disabled={!edit} onChange={(e) => save({ testDate: e.target.value || null })} /></Field>
+    </div>
+  </Card>;
+  return <Card title={t('p.rec.s5')}>
+    <div className="space-y-2">{TRAININGS.map((k) => <div key={k} className="flex flex-wrap items-center gap-3">
+      <span className={`w-64 text-sm ${a.trainings?.[k] ? 'font-medium text-teal-800' : 'text-slate-700'}`}>{a.trainings?.[k] ? '✓' : '○'} {t(`p.rec.tr.${k}`)}</span>
+      <Input type="date" className="w-44" aria-label={t(`p.rec.tr.${k}`)} value={a.trainings?.[k] ?? ''} disabled={!edit} onChange={(e) => save({ trainings: { [k]: e.target.value || null } })} />
+    </div>)}</div>
+    <p className="mt-2 text-xs text-slate-500">{t('p.rec.trainingsHint')}</p>
+  </Card>;
+}
+
+/** Candidate file + application + attachments, in one step (dossier submitted by the candidate). */
+function NewDossier({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+  const { t } = useI18n();
+  const toast = useToast();
+  const [c, setC] = useState<any>({});
+  const [files, setFiles] = useState<{ file: File; category: string }[]>([]);
+  const [busy, setBusy] = useState(false);
+  const set = (k: string, v: unknown) => setC({ ...c, [k]: v });
+  const txt = (k: string, type = 'text', req = false) => <Field label={t(`f.${k}`)} required={req}><Input type={type} value={c[k] ?? ''} onChange={(e) => set(k, type === 'number' ? (e.target.value === '' ? undefined : Number(e.target.value)) : e.target.value || undefined)} /></Field>;
+  const ch = (k: string, list: string, multi = false) => <Field label={t(`f.${k}`)}><ChoiceInput list={list} multi={multi} value={c[k]} onChange={(v) => set(k, v ?? undefined)} /></Field>;
+  const submit = async () => {
+    setBusy(true);
+    try {
+      const { requisitionId, ...cand } = c;
+      const created = await api.post<{ id: string }>('r/candidates', cand);
+      await api.post('recruitment/applications', { candidateId: created.id, requisitionId: requisitionId || null });
+      for (const f of files) {
+        const fd = new FormData();
+        fd.append('file', f.file); fd.append('ownerType', 'CANDIDATE'); fd.append('ownerId', created.id); fd.append('title', f.file.name); fd.append('category', f.category);
+        await api.upload('documents', fd);
+      }
+      toast.push(t('c.saved')); onDone();
+    } catch (e) { toast.error(e); } finally { setBusy(false); }
+  };
+  return <Drawer wide open onClose={onClose} title={t('p.rec.newDossier')} footer={<><Button onClick={onClose}>{t('c.cancel')}</Button><Button variant="primary" loading={busy} disabled={!c.lastName || !c.firstName} onClick={submit}>{t('c.save')}</Button></>}>
+    <div className="space-y-5">
+      <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('tab.identity')}</legend><div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        {txt('lastName', 'text', true)}{txt('firstName', 'text', true)}
+        <Field label={t('f.gender')}><Select value={c.gender ?? ''} placeholder={t('c.select')} options={['M', 'F'].map((x) => ({ value: x, label: t(`e.${x}`) }))} onChange={(e) => set('gender', e.target.value || undefined)} /></Field>
+        {txt('birthDate', 'date')}{txt('birthPlace')}{ch('nationality', 'NATIONALITY')}
+        <Field label={t('f.maritalStatus')}><Select value={c.maritalStatus ?? ''} placeholder={t('c.select')} options={['SINGLE', 'MARRIED', 'DIVORCED', 'WIDOWED'].map((x) => ({ value: x, label: t(`e.${x}`) }))} onChange={(e) => set('maritalStatus', e.target.value || undefined)} /></Field>
+        {txt('idNumber')}{txt('jobSeekerNumber')}
+      </div></fieldset>
+      <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('tab.contacts')}</legend><div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        {txt('phone')}{txt('email', 'email')}<Field label={t('f.address')}><Input value={c.address ?? ''} onChange={(e) => set('address', e.target.value || undefined)} /></Field>
+      </div></fieldset>
+      <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('p.emp.quals')}</legend><div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        {txt('occupation')}{txt('experienceYears', 'number')}{ch('education', 'EDUCATION')}
+        <div className="md:col-span-3">{ch('skills', 'SKILL', true)}</div>
+        <div className="md:col-span-2">{ch('languages', 'LANGUAGE', true)}</div>{ch('drivingLicense', 'LICENCE', true)}
+        <Field label={t('p.rec.otherQuals')} className="md:col-span-3"><Textarea value={c.notes ?? ''} onChange={(e) => set('notes', e.target.value || undefined)} /></Field>
+        <Field label={t('f.requisitionId')}><RefSelect resource="requisitions" value={c.requisitionId} onChange={(v) => set('requisitionId', v)} /></Field>{txt('availability')}{txt('source')}
+      </div></fieldset>
+      <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('p.rec.attachments')}</legend>
+        <input type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx,.txt" className="text-sm" onChange={(e) => setFiles([...files, ...[...(e.target.files ?? [])].map((file) => ({ file, category: 'CV' }))])} />
+        <div className="mt-2 space-y-1">{files.map((f, i) => <div key={i} className="flex items-center gap-2 text-sm"><Select className="w-36" value={f.category} onChange={(e) => setFiles(files.map((x, j) => (j === i ? { ...x, category: e.target.value } : x)))} options={DOC_CATS.map((x) => ({ value: x, label: x }))} /><span className="flex-1 truncate">{f.file.name}</span><Button size="sm" variant="ghost" onClick={() => setFiles(files.filter((_, j) => j !== i))}>✗</Button></div>)}</div>
+        <p className="mt-1 text-xs text-slate-500">PDF, PNG, JPG, DOCX — 10 Mo / fichier</p>
+      </fieldset>
+    </div>
+  </Drawer>;
+}
+const DOC_CATS = ['CV', 'LETTRE', 'DIPLOME', 'IDENTITE', 'CASIER', 'CERTIFICAT', 'AUTRE'];
+
+function Candidates() {
+  const { t } = useI18n();
+  const [docs, setDocs] = useState<{ id: string; name: string } | null>(null);
+  return <>
+    <ResourceView name="candidates" title={t('f.candidateId')} extraActions={(r) => <Button size="sm" variant="ghost" onClick={() => setDocs({ id: r.id as string, name: `${r.lastName} ${r.firstName}` })}>📎 {t('tab.documents')}</Button>} />
+    <Drawer open={!!docs} onClose={() => setDocs(null)} title={docs?.name ?? ''}>{docs && <CandidateDocs candidateId={docs.id} />}</Drawer>
+  </>;
 }
 
 function Interview({ i, reload }: { i: any; reload: () => void }) {
@@ -168,7 +257,7 @@ function CandidateDocs({ candidateId }: { candidateId: string }) {
   };
   return (
     <Card title={t('tab.documents')} actions={can('documents.create') && <span className="flex items-center gap-2">
-      <Select className="w-36" value={cat} onChange={(e) => setCat(e.target.value)} options={['CV', 'LETTRE', 'DIPLOME', 'IDENTITE', 'CASIER', 'CERTIFICAT', 'AUTRE'].map((c) => ({ value: c, label: c }))} />
+      <Select className="w-36" value={cat} onChange={(e) => setCat(e.target.value)} options={DOC_CATS.map((c) => ({ value: c, label: c }))} />
       <label className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-navy hover:border-teal-600"><Upload className="h-3.5 w-3.5" />{t('c.upload')}<input type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx,.txt" className="sr-only" onChange={(e) => up(e.target.files?.[0])} /></label>
     </span>}>
       {!data?.length ? <Empty /> : <div className="space-y-1">{data.map((d) => <div key={d.id} className="flex items-center justify-between gap-2 text-sm"><span><Badge>{d.category}</Badge> {d.title} <span className="text-xs text-slate-500">· {fmt.dateTime(d.createdAt)}</span></span><Button size="sm" variant="ghost" onClick={() => api.download(`documents/${d.id}/download`)}>{t('c.download')}</Button></div>)}</div>}
@@ -179,7 +268,7 @@ function CandidateDocs({ candidateId }: { candidateId: string }) {
 export default function Page() {
   const { t } = useI18n();
   return <TabbedResources perm="recruitment.view" titleKey="nav.recruitment" groupKey="nav.g.hr" tabs={[
-    { key: 'p', label: 'Pipeline', content: <Pipeline /> }, { key: 'c', label: t('f.candidateId'), resource: 'candidates' },
+    { key: 'p', label: 'Pipeline', content: <Pipeline /> }, { key: 'c', label: t('f.candidateId'), content: <Candidates /> },
     { key: 'r', label: t('f.requisitionId'), resource: 'requisitions' }, { key: 'i', label: t('f.scheduledAt'), resource: 'interviews' },
   ]} />;
 }

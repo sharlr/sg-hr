@@ -9,7 +9,7 @@ import { AuditService } from '../common/audit.service';
 import { addDays, d, isoWeekday, localToUtc, minutesBetween, utcToLocalHm, ymd } from '../common/dates';
 import { num } from '../common/num';
 import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
-import { notifyEmployees } from './shared';
+import { getSetting, notifyEmployees } from './shared';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
 
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -20,10 +20,40 @@ const CreateAssignment = z.object({
 const UpdateAssignment = z.object({ employeeId: z.string().uuid().optional(), postId: z.string().uuid().nullable().optional(), startTime: time.optional(), endTime: time.optional(), notes: z.string().max(500).optional(), reason: z.string().max(500).optional(), force: z.boolean().optional() });
 const Copy = z.object({ fromStart: zDate, fromEnd: zDate, toStart: zDate, siteId: z.string().uuid().optional() });
 const Publish = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional() });
-const Cycle = z.object({ cycleId: z.string().uuid().optional(), templateId: z.string().uuid().optional(), weekdays: z.array(z.coerce.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6]), employeeIds: z.array(z.string().uuid()).min(1), postId: z.string().uuid().nullable().optional(), from: zDate, to: zDate, offset: z.coerce.number().int().min(0).default(0) }).refine((v) => !!v.cycleId !== !!v.templateId, { message: 'cycleId or templateId (exactly one)' });
+const Cycle = z.object({ cycleId: z.string().uuid().optional(), templateId: z.string().uuid().optional(), weekdays: z.array(z.coerce.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6]), employeeIds: z.array(z.string().uuid()).min(1), postId: z.string().uuid().nullable().optional(), from: zDate, to: zDate, offset: z.coerce.number().int().min(0).default(0), stagger: z.coerce.number().int().min(1).optional(), reliefEmployeeId: z.string().uuid().nullable().optional(), dryRun: z.boolean().optional() }).refine((v) => !!v.cycleId !== !!v.templateId, { message: 'cycleId or templateId (exactly one)' });
+const CancelPlanned = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional(), postId: z.string().uuid().optional(), reason: z.string().min(2).max(500) });
 const Swap = z.object({ assignmentId: z.string().uuid(), toEmployeeId: z.string().uuid(), reason: z.string().max(500).optional() });
 
 export interface Violation { code: string; message: string }
+
+/**
+ * Rotation plan: shift code worked by each agent (index) on day k. Agents start the cycle `stagger` days apart.
+ * With a relief agent (who = -1), the shift left uncovered on a day (full-timers' rest day) goes to the relief —
+ * e.g. H24 7/7 with 2 mornings / 2 evenings / 2 nights / 1 rest: 3 full-timers + 1 relief = 3.5 agents.
+ */
+export function planCycle(pattern: string[], employees: number, days: number, offset: number, stagger: number, relief: boolean) {
+  const shifts: { who: number; k: number; code: string }[] = [];
+  const uncovered: { k: number; code: string }[] = [];
+  const codes = [...new Set(pattern.filter((c) => c !== 'REST'))];
+  for (let k = 0; k < days; k++) {
+    const today: string[] = [];
+    for (let ei = 0; ei < employees; ei++) {
+      const code = pattern[(k + offset + ei * stagger) % pattern.length];
+      if (code && code !== 'REST') { shifts.push({ who: ei, k, code }); today.push(code); }
+    }
+    if (!relief) continue;
+    const gaps = codes.filter((c) => !today.includes(c));
+    if (gaps[0]) shifts.push({ who: -1, k, code: gaps[0] });
+    for (const code of gaps.slice(1)) uncovered.push({ k, code });
+  }
+  return { shifts, uncovered };
+}
+
+/** Hours of a requirement slot (HH:MM → HH:MM, may end the next day; equal times = 24 h). */
+export function slotHours(start: string, end: string) {
+  const m = (x: string) => +x.slice(0, 2) * 60 + +x.slice(3, 5);
+  return ((m(end) - m(start) + 1440) % 1440 || 1440) / 60;
+}
 
 @Injectable()
 export class PlanningService {
@@ -164,26 +194,55 @@ export class PlanningService {
     if (dto.templateId && !fixed) throw notFound('Shift template');
     const cycle = fixed ? { code: `FIXE:${fixed.code}`, pattern: [fixed.code] } : await ctx.db.rotationCycle.findUnique({ where: { id: dto.cycleId } });
     if (!cycle || !cycle.pattern.length) throw notFound('Rotation cycle');
+    const days = Math.round((d(dto.to).getTime() - d(dto.from).getTime()) / 86400000) + 1;
+    const n = dto.employeeIds.length;
+    const stagger = dto.stagger ?? (fixed ? 1 : Math.max(1, Math.floor(cycle.pattern.length / n)));
+    const relief = !fixed && !!dto.reliefEmployeeId;
+    if (relief && dto.employeeIds.includes(dto.reliefEmployeeId!)) throw new DomainError('VALIDATION_FAILED', 'The relief agent must not be one of the full-time agents', 400);
+    const plan = planCycle(cycle.pattern, n, days, dto.offset, fixed ? 0 : stagger, relief);
     let created = 0;
     const skipped: { employeeId: string; date: string; reason: string }[] = [];
-    const days = Math.round((d(dto.to).getTime() - d(dto.from).getTime()) / 86400000) + 1;
-    for (const [ei, employeeId] of dto.employeeIds.entries()) {
-      for (let k = 0; k < days; k++) {
-        if (fixed && !dto.weekdays.includes(addDays(d(dto.from), k).getUTCDay() || 7)) continue;
-        const code = cycle.pattern[(k + dto.offset + ei) % cycle.pattern.length];
-        if (!code || code === 'REST') continue;
-        const t = templates.get(code);
-        if (!t) { skipped.push({ employeeId, date: '', reason: `UNKNOWN_TEMPLATE ${code}` }); continue; }
-        const date = ymd(addDays(d(dto.from), k));
-        const { startAt, endAt } = await this.resolveTimes(ctx.db, date, t.id);
-        const v = await this.checkConstraints(ctx.db, employeeId, date, startAt, endAt);
-        if (v.length) { skipped.push({ employeeId, date, reason: v.map((x) => x.code).join(',') }); continue; }
-        await ctx.db.scheduleAssignment.create({ data: { employeeId, postId: dto.postId ?? null, templateId: t.id, date: d(date), startAt, endAt, createdBy: ctx.user.name, changes: { create: { changeType: 'CREATE', newValues: { cycle: cycle.code }, by: ctx.user.name } } } });
-        created++;
-      }
+    const proposals: { employeeId: string; date: string; code: string; start: string; end: string; relief: boolean; violations: string[] }[] = [];
+    for (const s of plan.shifts) {
+      const employeeId = s.who < 0 ? dto.reliefEmployeeId! : dto.employeeIds[s.who];
+      const date = ymd(addDays(d(dto.from), s.k));
+      if (fixed && !dto.weekdays.includes(isoWeekday(d(date)))) continue;
+      const t = templates.get(s.code);
+      if (!t) { skipped.push({ employeeId, date, reason: `UNKNOWN_TEMPLATE ${s.code}` }); continue; }
+      const { startAt, endAt } = await this.resolveTimes(ctx.db, date, t.id);
+      const v = await this.checkConstraints(ctx.db, employeeId, date, startAt, endAt);
+      if (dto.dryRun) { proposals.push({ employeeId, date, code: t.code, start: utcToLocalHm(startAt), end: utcToLocalHm(endAt), relief: s.who < 0, violations: v.map((x) => x.code) }); continue; }
+      if (v.length) { skipped.push({ employeeId, date, reason: v.map((x) => x.code).join(',') }); continue; }
+      await ctx.db.scheduleAssignment.create({ data: { employeeId, postId: dto.postId ?? null, templateId: t.id, date: d(date), startAt, endAt, createdBy: ctx.user.name, changes: { create: { changeType: 'CREATE', newValues: { cycle: cycle.code, relief: s.who < 0 }, by: ctx.user.name } } } });
+      created++;
     }
+    const uncovered = plan.uncovered.map((u) => ({ date: ymd(addDays(d(dto.from), u.k)), code: u.code }));
+    if (dto.dryRun) return { proposals, uncovered, stagger };
     await this.audit.log(ctx, 'GENERATE_CYCLE', 'schedule', null, null, { cycle: cycle.code, created, skipped: skipped.length });
-    return { created, skipped };
+    return { created, skipped, uncovered };
+  }
+
+  /** Cancels the shifts still PLANNED (not published) in a period — to redo a planning without deleting shifts one by one. */
+  async cancelPlanned(ctx: Ctx, body: unknown) {
+    const dto = parse(CancelPlanned, body);
+    const where: Prisma.ScheduleAssignmentWhereInput = { date: { gte: d(dto.from), lte: d(dto.to) }, status: 'PLANNED', employee: employeeScope(ctx.user), ...(dto.postId ? { postId: dto.postId } : {}), ...(dto.siteId ? { post: { siteId: dto.siteId } } : {}) };
+    const rows = await ctx.db.scheduleAssignment.findMany({ where, select: { id: true } });
+    await ctx.db.$transaction([
+      ctx.db.scheduleAssignment.updateMany({ where: { id: { in: rows.map((x) => x.id) } }, data: { status: 'CANCELLED', version: { increment: 1 } } }),
+      ctx.db.scheduleChange.createMany({ data: rows.map((x) => ({ assignmentId: x.id, changeType: 'CANCEL', oldValues: { status: 'PLANNED' }, newValues: { status: 'CANCELLED', reason: dto.reason }, by: ctx.user.name })) }),
+    ]);
+    await this.audit.log(ctx, 'CANCEL_PLANNED', 'schedule', null, null, { ...dto, cancelled: rows.length }, dto.reason);
+    return { cancelled: rows.length };
+  }
+
+  /** Full-time equivalents needed per post = weekly hours of its requirements / weekly working hours (e.g. H24 7/7 = 168 h / 48 h = 3.5). */
+  async fte(ctx: Ctx) {
+    const weekly = await getSetting(ctx.db, 'overtime.weeklyThresholdHours', 48);
+    const today = d(ymd(new Date()));
+    const reqs = await ctx.db.staffingRequirement.findMany({ where: { active: true, validFrom: { lte: today }, OR: [{ validTo: null }, { validTo: { gte: today } }] } });
+    const by = new Map<string, number>();
+    for (const x of reqs) by.set(x.postId, (by.get(x.postId) ?? 0) + slotHours(x.startTime, x.endTime) * num(x.headcount) * x.weekdays.length);
+    return { weeklyHours: weekly, posts: [...by].map(([postId, hours]) => ({ postId, hours: Math.round(hours * 100) / 100, fte: Math.round((hours / weekly) * 100) / 100 })) };
   }
 
   async publish(ctx: Ctx, body: unknown) {
@@ -216,7 +275,7 @@ export class PlanningService {
         // an agent covers the slot if their shift covers at least 50% of it
         const slot = minutesBetween(startAt, endAt);
         const planned = new Set(assigns.filter((a) => a.postId === r.postId && minutesBetween(new Date(Math.max(a.startAt.getTime(), startAt.getTime())), new Date(Math.min(a.endAt.getTime(), endAt.getTime()))) >= slot / 2).map((a) => a.employeeId)).size;
-        out.push({ date, requirementId: r.id, post: r.post, slot: `${r.startTime}-${r.endTime}`, periodLabel: r.periodLabel, required: r.headcount, planned, gap: planned - r.headcount, status: planned < r.headcount ? 'UNDER' : planned > r.headcount ? 'OVER' : 'OK' });
+        out.push({ date, requirementId: r.id, post: r.post, slot: `${r.startTime}-${r.endTime}`, periodLabel: r.periodLabel, required: num(r.headcount), planned, gap: planned - num(r.headcount), status: planned < num(r.headcount) ? 'UNDER' : planned > num(r.headcount) ? 'OVER' : 'OK' });
       }
     }
     const summary = { slots: out.length, under: out.filter((x) => x.status === 'UNDER').length, over: out.filter((x) => x.status === 'OVER').length, required: out.reduce((s, x) => s + (x.required as number), 0), planned: out.reduce((s, x) => s + (x.planned as number), 0) };
@@ -270,6 +329,8 @@ export class PlanningController {
   @Get('assignments/:id/history') @Perm('planning.view') history(@C() ctx: Ctx, @Param('id') id: string) { return this.svc.history(ctx, id); }
   @Post('copy') @Perm('planning.create') copy(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.copy(ctx, b); }
   @Post('generate-cycle') @Perm('planning.create') cycle(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.generateCycle(ctx, b); }
+  @Post('cancel-planned') @Perm('planning.update') cancelPlanned(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.cancelPlanned(ctx, b); }
+  @Get('fte') @Perm('planning.view') fte(@C() ctx: Ctx) { return this.svc.fte(ctx); }
   @Post('publish') @Perm('planning.validate') publish(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.publish(ctx, b); }
   @Get('coverage') @Perm('planning.view') coverage(@C() ctx: Ctx, @Query() q: { from: string; to: string; siteId?: string; clientId?: string }) { return this.svc.coverage(ctx, q); }
   @Post('swaps') @Perm('planning.create') swap(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.requestSwap(ctx, b); }

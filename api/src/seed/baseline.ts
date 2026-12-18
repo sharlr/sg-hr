@@ -134,7 +134,7 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     { code: 'M8', name: 'Matin 8h', startTime: '06:00', endTime: '14:00', kind: 'STAGGERED', color: '#3B82A0' },
     { code: 'S8', name: 'Soir 8h', startTime: '14:00', endTime: '22:00', kind: 'STAGGERED', color: '#B7791F' },
     { code: 'ADM', name: 'Administratif', startTime: '07:00', endTime: '15:00', kind: 'FIXED', color: '#64748B' },
-  ] });
+  ], skipDuplicates: true }); // M8/S8/N8 also come from migration 0004
   await db.rotationCycle.create({ data: { code: '2J2N2R', name: '2 jours / 2 nuits / 2 repos', pattern: ['J12', 'J12', 'N12', 'N12', 'REST', 'REST'] } });
 
   const year = new Date().getUTCFullYear();
