@@ -8,7 +8,7 @@ export const EMPLOYEE_TARGETS: Record<string, { type: 'string' | 'date' | 'int' 
   nationality: { type: 'string', perm: 'employees.sensitive' }, maritalStatus: { type: 'string', perm: 'employees.sensitive' }, childrenCount: { type: 'int', perm: 'employees.sensitive' },
   idDocType: { type: 'string', perm: 'employees.sensitive' }, idDocNumber: { type: 'string', perm: 'employees.sensitive' },
   bankName: { type: 'string', perm: 'employees.sensitive' }, bankAccount: { type: 'string', perm: 'employees.sensitive' },
-  baseSalary: { type: 'decimal', perm: 'salary.view' }, hireDate: { type: 'date' },
+  baseSalary: { type: 'decimal', perm: 'salary.view' }, hireDate: { type: 'date' }, seniorityDate: { type: 'date' },
   companyCode: { type: 'code', codeModel: 'company', field: 'companyId' }, establishmentCode: { type: 'code', codeModel: 'establishment', field: 'establishmentId' },
   departmentCode: { type: 'code', codeModel: 'department', field: 'departmentId' }, positionCode: { type: 'code', codeModel: 'position', field: 'positionId' },
   categoryCode: { type: 'code', codeModel: 'professionalCategory', field: 'categoryId' },

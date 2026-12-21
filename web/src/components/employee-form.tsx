@@ -6,7 +6,7 @@ import { Field, Input, Select, Textarea } from './ui';
 import { ChoiceInput, RefSelect } from './resource';
 
 export type Emp = Record<string, any>;
-export const SENSITIVE = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry'];
+export const SENSITIVE = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'paymentMethod', 'cnssNumber', 'bloodGroup', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry'];
 
 export function EmployeeForm({ value, onChange, errors, mode }: { value: Emp; onChange: (v: Emp) => void; errors: Record<string, string>; mode: 'create' | 'edit' }) {
   const { t } = useI18n();
@@ -44,12 +44,18 @@ export function EmployeeForm({ value, onChange, errors, mode }: { value: Emp; on
           <Field label={t('f.positionId')}><RefSelect resource="positions" value={value.positionId} onChange={(v) => set('positionId', v)} /></Field>
           <Field label={t('f.categoryId')}><RefSelect resource="categories" value={value.categoryId} onChange={(v) => set('categoryId', v)} /></Field>
           <Field label={t('f.managerId')}><RefSelect resource="employees" value={value.managerId} onChange={(v) => set('managerId', v)} /></Field>
-          {mode === 'create' && txt('hireDate', 'date', true)}
+          {mode === 'create' ? txt('hireDate', 'date', true) : <Field label={t('f.hireDate')} hint={t('p.emp.hireFixed')}><Input type="date" value={value.hireDate ?? ''} disabled /></Field>}
+          <Field label={t('f.seniorityDate')} hint={t('p.emp.seniorityHint')}><Input type="date" value={value.seniorityDate ?? ''} onChange={(e) => set('seniorityDate', e.target.value || null)} /></Field>
           {can('salary.view') && mode === 'create' && txt('baseSalary', 'number')}
-          {sens && <>{txt('bankName')}{txt('bankAccount')}</>}
           {can('payrollconfig.view') && <Field label={t('f.payrollTemplateId')}><RefSelect resource="payroll-templates" value={value.payrollTemplateId} onChange={(v) => set('payrollTemplateId', v)} /></Field>}
         </div>
       </fieldset>
+      {sens && <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('tab.bank')}</legend>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <Field label={t('f.paymentMethod')}><Select value={value.paymentMethod ?? ''} placeholder={t('c.select')} options={['TRANSFER', 'CASH', 'CHECK', 'MOBILE'].map((x) => ({ value: x, label: t(`p.emp.pay.${x}`) }))} onChange={(e) => set('paymentMethod', e.target.value || null)} /></Field>
+          {txt('bankName')}{txt('bankAccount')}
+        </div>
+      </fieldset>}
       <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('p.leave.balances')}</legend>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3"><Field label={t('f.leaveDaysPerMonth')} hint={t('p.emp.leaveHint')}><Input type="number" step="0.25" min={0} value={value.leaveDaysPerMonth ?? ''} onChange={(e) => set('leaveDaysPerMonth', e.target.value === '' ? null : Number(e.target.value))} /></Field></div>
       </fieldset>

@@ -39,7 +39,7 @@ function Pipeline() {
   if (loading || !data) return <Loading />;
   const sel = data.find((a) => a.id === selId) ?? null;
   const needle = q.trim().toLowerCase();
-  const rows = needle ? data.filter((a) => [a.candidate.lastName, a.candidate.firstName, a.candidate.occupation, a.candidate.skills, a.candidate.education, a.candidate.languages, a.requisition?.reference].some((x) => x?.toLowerCase().includes(needle))) : data;
+  const rows = needle ? data.filter((a) => [a.candidate.lastName, a.candidate.firstName, a.candidate.occupation, a.candidate.domains, a.candidate.skills, a.candidate.education, a.candidate.languages, a.requisition?.reference].some((x) => x?.toLowerCase().includes(needle))) : data;
   const move = async (to: string) => { try { await api.post(`recruitment/applications/${sel.id}/transition`, { to, comment }); toast.push(t('c.done')); setComment(''); reload(); } catch (e) { toast.error(e); } };
   const next = sel ? (tr.data?.[sel.status] ?? []).filter((s) => !['REJECTED', 'PENDING', 'HIRED'].includes(s)) : [];
   const saveItv = async () => {
@@ -88,7 +88,7 @@ function Pipeline() {
             <Field label={t('c.comment')}><Textarea rows={2} value={comment} onChange={(e) => setComment(e.target.value)} /></Field>
             <div className="mt-2 flex flex-wrap gap-2">
               {next.map((s) => <Button key={s} variant={s === 'APPROVED' ? 'teal' : 'primary'} onClick={() => move(s)}>✓ {t('p.rec.moveTo')} « {t(`e.${s}`)} »</Button>)}
-              {(sel.status === 'APPROVED' || sel.status === 'TRAINING') && can('recruitment.validate') && <Button variant="primary" disabled={sel.status === 'TRAINING' && !trainingsDone(sel)} title={sel.status === 'TRAINING' && !trainingsDone(sel) ? t('p.rec.trainingsFirst') : undefined} onClick={() => setConv({ startDate: todayStr(), weeklyHours: 48 })}>✓ {t('p.rec.hire')}</Button>}
+              {can('recruitment.validate') && <Button variant={['APPROVED', 'TRAINING'].includes(sel.status) ? 'primary' : 'secondary'} onClick={() => setConv({ startDate: todayStr(), weeklyHours: 48 })}>✓ {t('p.rec.hire')}</Button>}
               {['PRESELECTED', 'INTERVIEW'].includes(sel.status) && <Button onClick={() => setItv({ date: todayStr(), time: '09:00' })}>📅 {t('p.rec.planItv')}</Button>}
               {(tr.data?.[sel.status] ?? []).includes('PENDING') && <Button onClick={() => move('PENDING')}>⏸ {t('e.PENDING')}</Button>}
               {(tr.data?.[sel.status] ?? []).includes('REJECTED') && <Button variant="danger" onClick={() => move('REJECTED')}>✗ {t('p.rec.reject')}</Button>}
@@ -99,6 +99,7 @@ function Pipeline() {
           <Card title={t('p.rec.file')}>
             <dl className="grid grid-cols-1 gap-x-6 gap-y-2 md:grid-cols-2">
               {([['f.occupation', sel.candidate.occupation], ['f.experienceYears', sel.candidate.experienceYears], ['f.email', sel.candidate.email], ['f.phone', sel.candidate.phone], ['f.gender', sel.candidate.gender && t(`e.${sel.candidate.gender}`)], ['f.birthDate', fmt.date(sel.candidate.birthDate)], ['f.birthPlace', sel.candidate.birthPlace], ['f.nationality', sel.candidate.nationality], ['f.maritalStatus', sel.candidate.maritalStatus && t(`e.${sel.candidate.maritalStatus}`)], ['f.idNumber', sel.candidate.idNumber], ['f.jobSeekerNumber', sel.candidate.jobSeekerNumber], ['f.address', sel.candidate.address], ['f.testScore', sel.testScore !== null ? `${sel.testScore}/20` : null], ['f.education', sel.candidate.education], ['f.languages', sel.candidate.languages], ['f.drivingLicense', sel.candidate.drivingLicense], ['f.availability', sel.candidate.availability], ['f.source', sel.candidate.source], ['f.requisitionId', sel.requisition ? `${sel.requisition.reference} — ${sel.requisition.title}` : null], ['f.score', sel.score]] as [string, any][]).map(([k, v]) => <div key={k}><dt className="text-xs text-slate-500">{t(k)}</dt><dd className="font-medium text-slate-800">{v ?? '—'}</dd></div>)}
+              <div className="md:col-span-2"><dt className="text-xs text-slate-500">{t('f.domains')}</dt><dd className="text-slate-800">{sel.candidate.domains ?? '—'}</dd></div>
               <div className="md:col-span-2"><dt className="text-xs text-slate-500">{t('f.skills')}</dt><dd className="text-slate-800">{sel.candidate.skills ?? '—'}</dd></div>
               {sel.candidate.notes && <div className="md:col-span-2"><dt className="text-xs text-slate-500">{t('f.notes')}</dt><dd className="whitespace-pre-wrap text-slate-800">{sel.candidate.notes}</dd></div>}
             </dl>
@@ -123,6 +124,7 @@ function Pipeline() {
       <Drawer open={!!conv} onClose={() => setConv(null)} title={`${t('e.HIRED')} — ${sel?.candidate.lastName ?? ''}`} footer={<><Button onClick={() => setConv(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={async () => { try { const r = await api.post(`recruitment/applications/${sel.id}/convert`, conv); toast.push(`${t('c.done')} — ${r.matricule} / ${r.contractRef}`); setConv(null); setSelId(null); reload(); } catch (e) { toast.error(e); } }}>{t('c.create')}</Button></>}>
         {conv && <div className="space-y-3">
           <p className="rounded bg-teal-50 p-2 text-xs text-teal-700">Identité, contacts et documents repris du dossier candidat — aucune ressaisie.</p>
+          {sel && !trainingsDone(sel) && <p role="alert" className="rounded border border-amber-100 bg-amber-50 p-2 text-xs text-amber-700">{t('p.rec.hireEarly')} {TRAININGS.filter((k) => !sel.trainings?.[k]).map((k) => t(`p.rec.tr.${k}`)).join(', ')}</p>}
           {(['companyId:companies', 'establishmentId:establishments', 'departmentId:departments', 'positionId:positions', 'categoryId:categories', 'contractTypeId:contract-types'] as const).map((x) => { const [k, r] = x.split(':'); return <Field key={k} label={t(`f.${k}`)} required={['companyId', 'establishmentId', 'contractTypeId'].includes(k)}><RefSelect resource={r} value={conv[k]} onChange={(v) => setConv({ ...conv, [k]: v })} /></Field>; })}
           <Field label={t('f.startDate')} required><Input type="date" value={conv.startDate} onChange={(e) => setConv({ ...conv, startDate: e.target.value })} /></Field>
           <Field label={t('f.endDate')} hint="CDD"><Input type="date" value={conv.endDate ?? ''} onChange={(e) => setConv({ ...conv, endDate: e.target.value || null })} /></Field>
@@ -137,7 +139,7 @@ function Pipeline() {
 }
 
 function Progress({ a, reload }: { a: any; reload: () => void }) {
-  const { t } = useI18n();
+  const { t, fmt } = useI18n();
   const { can } = useSession();
   const toast = useToast();
   const save = async (body: any) => { try { await api.post(`recruitment/applications/${a.id}/progress`, body); toast.push(t('c.saved')); reload(); } catch (e) { toast.error(e); } };
@@ -149,9 +151,9 @@ function Progress({ a, reload }: { a: any; reload: () => void }) {
     </div>
   </Card>;
   return <Card title={t('p.rec.s5')}>
-    <div className="space-y-2">{TRAININGS.map((k) => <div key={k} className="flex flex-wrap items-center gap-3">
+    <div className="space-y-2">{TRAININGS.map((k) => ({ k, planned: a.candidate.trainingAttendance?.find((x: any) => x.session.kind === k && x.session.status !== 'COMPLETED')?.session })).map(({ k, planned }) => <div key={k} className="flex flex-wrap items-center gap-3">
       <span className={`w-64 text-sm ${a.trainings?.[k] ? 'font-medium text-teal-800' : 'text-slate-700'}`}>{a.trainings?.[k] ? '✓' : '○'} {t(`p.rec.tr.${k}`)}</span>
-      <Input type="date" className="w-44" aria-label={t(`p.rec.tr.${k}`)} value={a.trainings?.[k] ?? ''} disabled={!edit} onChange={(e) => save({ trainings: { [k]: e.target.value || null } })} />
+      <Input type="date" className="w-44" aria-label={t(`p.rec.tr.${k}`)} value={a.trainings?.[k] ?? ''} disabled={!edit} onChange={(e) => save({ trainings: { [k]: e.target.value || null } })} />{planned && !a.trainings?.[k] && <Badge tone="warn">{t('p.trn.PLANNED')} {fmt.date(planned.startDate)}</Badge>}
     </div>)}</div>
     <p className="mt-2 text-xs text-slate-500">{t('p.rec.trainingsHint')}</p>
   </Card>;
@@ -195,6 +197,7 @@ function NewDossier({ onClose, onDone }: { onClose: () => void; onDone: () => vo
       </div></fieldset>
       <fieldset><legend className="mb-2 text-sm font-semibold text-navy">{t('p.emp.quals')}</legend><div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         {txt('occupation')}{txt('experienceYears', 'number')}{ch('education', 'EDUCATION')}
+        <div className="md:col-span-3">{ch('domains', 'DOMAIN', true)}</div>
         <div className="md:col-span-3">{ch('skills', 'SKILL', true)}</div>
         <div className="md:col-span-2">{ch('languages', 'LANGUAGE', true)}</div>{ch('drivingLicense', 'LICENCE', true)}
         <Field label={t('p.rec.otherQuals')} className="md:col-span-3"><Textarea value={c.notes ?? ''} onChange={(e) => set('notes', e.target.value || undefined)} /></Field>

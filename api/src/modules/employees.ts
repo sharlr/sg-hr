@@ -13,7 +13,7 @@ import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.servi
 import { getSetting, nextSequence } from './shared';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
 
-export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'cnssNumber', 'bloodGroup', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry'];
+export const SENSITIVE_EMPLOYEE_FIELDS = ['birthDate', 'birthPlace', 'nationality', 'maritalStatus', 'childrenCount', 'address', 'emergencyContact', 'idDocType', 'idDocNumber', 'idDocExpiry', 'bankName', 'bankAccount', 'paymentMethod', 'cnssNumber', 'bloodGroup', 'motherName', 'cnssCardNumber', 'residencePermitNumber', 'residencePermitExpiry', 'workPermitNumber', 'workPermitExpiry'];
 export const SALARY_FIELDS = ['baseSalary'];
 const ASSIGNMENT_FIELDS = ['companyId', 'establishmentId', 'departmentId', 'positionId', 'categoryId', 'managerId'];
 
@@ -35,6 +35,7 @@ const base = {
   idDocExpiry: zDate.nullable().optional(),
   bankName: z.string().max(100).nullable().optional(),
   bankAccount: z.string().max(60).nullable().optional(),
+  paymentMethod: z.enum(['TRANSFER', 'CASH', 'CHECK', 'MOBILE']).nullable().optional(),
   companyId: z.string().uuid(),
   establishmentId: z.string().uuid(),
   departmentId: z.string().uuid().nullable().optional(),
@@ -42,6 +43,7 @@ const base = {
   categoryId: z.string().uuid().nullable().optional(),
   managerId: z.string().uuid().nullable().optional(),
   hireDate: zDate,
+  seniorityDate: zDate.nullable().optional(),
   baseSalary: z.coerce.number().min(0).optional(),
   extraFields: z.record(z.any()).nullable().optional(),
   cnssNumber: z.string().max(40).nullable().optional(),
@@ -72,7 +74,7 @@ const Transfer = z.object({
   positionId: z.string().uuid().nullable().optional(), categoryId: z.string().uuid().nullable().optional(), managerId: z.string().uuid().nullable().optional(),
 });
 
-const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate', 'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry'];
+const DATE_FIELDS = ['birthDate', 'idDocExpiry', 'hireDate', 'seniorityDate', 'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry'];
 
 /** Identity / permit documents with an expiry date, and whether they are personal (sensitive) data. */
 const EXPIRING_DOCS = [
@@ -220,7 +222,7 @@ export class EmployeesService {
     const e = await this.get(ctx, id);
     const db = ctx.db;
     const salary = can(ctx.user, 'salary.view');
-    const [company, establishment, department, position, category, manager, contracts, history, documents, absences, events, leaveBalances, leaveRequests, training, certifications, competencies, reviews, disciplinary, departures, payslips, fixedElements, onboarding, overtime, assignments] = await Promise.all([
+    const [company, establishment, department, position, category, manager, contracts, history, documents, absences, events, leaveBalances, leaveRequests, training, certifications, competencies, reviews, disciplinary, departures, payslips, fixedElements, onboarding, overtime, assignments, trainingNeeds] = await Promise.all([
       db.company.findUnique({ where: { id: e.companyId }, select: { code: true, name: true } }),
       db.establishment.findUnique({ where: { id: e.establishmentId }, select: { code: true, name: true } }),
       e.departmentId ? db.department.findUnique({ where: { id: e.departmentId }, select: { code: true, name: true } }) : null,
@@ -245,6 +247,7 @@ export class EmployeesService {
       db.onboardingTask.findMany({ where: { employeeId: id }, orderBy: { dueDate: 'asc' } }),
       db.overtime.findMany({ where: { employeeId: id }, orderBy: { date: 'desc' }, take: 30 }),
       can(ctx.user, 'planning.view') ? db.scheduleAssignment.findMany({ where: { employeeId: id, date: { gte: d(new Date(Date.now() - 14 * 86400000)) } }, orderBy: { startAt: 'asc' }, take: 60, include: { post: { select: { code: true, name: true } } } }) : [],
+      db.trainingNeed.findMany({ where: { employeeId: id, status: { notIn: ['DONE', 'REJECTED'] } }, orderBy: { createdAt: 'desc' } }),
     ]);
     if (!salary) {
       contracts.forEach((c) => { (c as Record<string, unknown>).baseSalary = undefined; c.amendments.forEach((a) => ((a as Record<string, unknown>).newSalary = undefined)); });
@@ -256,7 +259,7 @@ export class EmployeesService {
     await this.audit.log(ctx, 'VIEW_PROFILE', 'employee', id);
     return serialize({
       employee, org: { company, establishment, department, position, category, manager },
-      contracts, history, documents, absences, events, leaveBalances, leaveRequests, training, certifications, competencies, reviews, disciplinary, departures, payslips, fixedElements, onboarding, overtime, assignments,
+      contracts, history, documents, absences, events, leaveBalances, leaveRequests, training, certifications, competencies, reviews, disciplinary, departures, payslips, fixedElements, onboarding, overtime, assignments, trainingNeeds,
       today: ymd(new Date()),
     }, DATE_ONLY);
   }

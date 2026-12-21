@@ -5,10 +5,10 @@ import { C, Ctx, Perm } from '../common/context';
 import { parse, zDate } from '../common/validation';
 import { DomainError, notFound } from '../common/errors';
 import { AuditService } from '../common/audit.service';
-import { addDays, d, ymd } from '../common/dates';
+import { addDays, addMonths, d, ymd } from '../common/dates';
 import { DATE_ONLY, serialize } from '../resources/resource.service';
 import { EmployeesService } from './employees';
-import { getSetting, nextSequence, notifyRoles } from './shared';
+import { getSetting, nextSequence, notifyRoles, TRAINING_LABELS, TRAININGS } from './shared';
 
 /** Allowed status transitions of an application. */
 export const TRANSITIONS: Record<string, string[]> = {
@@ -28,7 +28,6 @@ export const TRANSITIONS: Record<string, string[]> = {
 };
 
 const Apply = z.object({ candidateId: z.string().uuid(), requisitionId: z.string().uuid().nullable().optional(), notes: z.string().optional() });
-export const TRAININGS = ['BASE', 'EPI', 'PS'] as const; // formation de base, équipements de protection individuelle, premiers secours
 const Progress = z.object({ testScore: z.coerce.number().int().min(0).max(20).nullable().optional(), testDate: zDate.nullable().optional(), trainings: z.object({ BASE: zDate.nullable().optional(), EPI: zDate.nullable().optional(), PS: zDate.nullable().optional() }).optional() });
 const Transition = z.object({ to: z.string(), comment: z.string().max(2000).optional(), score: z.coerce.number().int().min(0).max(100).optional() });
 const Convert = z.object({
@@ -80,7 +79,7 @@ export class RecruitmentService {
   async pipeline(ctx: Ctx, requisitionId?: string) {
     const rows = await ctx.db.application.findMany({
       where: requisitionId ? { requisitionId } : {},
-      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true, education: true, languages: true, drivingLicense: true, availability: true, source: true, notes: true, gender: true, birthDate: true, birthPlace: true, nationality: true, maritalStatus: true, idNumber: true, jobSeekerNumber: true, address: true } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
+      include: { candidate: { select: { id: true, firstName: true, lastName: true, occupation: true, experienceYears: true, email: true, phone: true, skills: true, domains: true, education: true, languages: true, drivingLicense: true, availability: true, source: true, notes: true, gender: true, birthDate: true, birthPlace: true, nationality: true, maritalStatus: true, idNumber: true, jobSeekerNumber: true, address: true, trainingAttendance: { where: { session: { kind: { not: null }, status: { not: 'CANCELLED' } } }, select: { result: true, session: { select: { kind: true, title: true, startDate: true, status: true } } } } } }, requisition: { select: { reference: true, title: true } }, interviews: { orderBy: { scheduledAt: 'desc' } }, history: { orderBy: { at: 'desc' } } },
       orderBy: { updatedAt: 'desc' },
       take: 500,
     });
@@ -98,16 +97,14 @@ export class RecruitmentService {
     return serialize(u, DATE_ONLY);
   }
 
-  /** Approved candidate → employee + contract + onboarding, in one transaction, without re-keying. */
+  /** Candidate → employee + contract + onboarding, in one transaction, without re-keying. Possible at any step; trainings not done yet become training needs of the employee. */
   async convert(ctx: Ctx, applicationId: string, body: unknown) {
     const dto = parse(Convert, body);
     const app = await ctx.db.application.findUnique({ where: { id: applicationId }, include: { candidate: true } });
     if (!app) throw notFound('Application');
-    if (app.status === 'TRAINING') {
-      const done = (app.trainings ?? {}) as Record<string, string | null>;
-      const missing = TRAININGS.filter((k) => !done[k]);
-      if (missing.length) throw new DomainError('TRAININGS_MISSING', `Formations non terminées : ${missing.join(', ')}`, 409, { missing });
-    } else if (app.status !== 'APPROVED') throw new DomainError('NOT_APPROVED', 'Only a candidate who completed the trainings (or an approved one) can be hired', 409);
+    if (['REJECTED', 'HIRED'].includes(app.status)) throw new DomainError('INVALID_STATE', 'Closed application', 409);
+    const done = (app.trainings ?? {}) as Record<string, string | null>;
+    const missing = TRAININGS.filter((k) => !done[k]);
     const c = app.candidate;
     const exists = await ctx.db.employee.findUnique({ where: { candidateId: c.id } });
     if (exists) throw new DomainError('ALREADY_CONVERTED', `Candidate already converted (${exists.matricule})`, 409);
@@ -131,9 +128,18 @@ export class RecruitmentService {
           probationEndDate: type.defaultProbationDays ? addDays(d(dto.startDate), type.defaultProbationDays - 1) : null, baseSalary: dto.baseSalary, weeklyHours: dto.weeklyHours, status: 'ACTIVE',
         },
       });
+      // trainings follow the person: enrolments, certifications obtained, and what remains to be organised
+      const sessions = await tx.trainingAttendance.findMany({ where: { candidateId: c.id, session: { status: 'COMPLETED' } }, include: { session: { include: { provider: true } } } });
+      await tx.trainingAttendance.updateMany({ where: { candidateId: c.id }, data: { employeeId: emp.id } });
+      for (const k of TRAININGS) {
+        const at = done[k];
+        if (!at) { await tx.trainingNeed.create({ data: { employeeId: emp.id, topic: TRAINING_LABELS[k], priority: 'HIGH', status: 'APPROVED', planYear: new Date().getUTCFullYear(), notes: 'Formation obligatoire non effectuée avant l’embauche' } }); continue; }
+        const s = sessions.find((x) => x.session.kind === k && ymd(x.session.endDate) === at)?.session;
+        await tx.certification.create({ data: { employeeId: emp.id, name: s?.certificationName || TRAINING_LABELS[k], issuer: s?.provider?.name, issuedAt: d(at), expiresAt: s?.validityMonths ? addMonths(d(at), s.validityMonths) : null } });
+      }
       await tx.onboardingTask.createMany({ data: tasks.map((title, idx) => ({ employeeId: emp.id, title, dueDate: addDays(d(dto.startDate), idx < 2 ? 0 : 7) })) });
       await tx.candidate.update({ where: { id: c.id }, data: { status: 'HIRED' } });
-      await tx.application.update({ where: { id: applicationId }, data: { status: 'HIRED', history: { create: { fromStatus: app.status, toStatus: 'HIRED', comment: `Employee ${emp.matricule}`, by: ctx.user.name } } } });
+      await tx.application.update({ where: { id: applicationId }, data: { status: 'HIRED', history: { create: { fromStatus: app.status, toStatus: 'HIRED', comment: `${emp.matricule}${missing.length ? ` — formations restant à faire : ${missing.join(', ')}` : ''}`, by: ctx.user.name } } } });
       await tx.document.updateMany({ where: { ownerType: 'CANDIDATE', ownerId: c.id }, data: { employeeId: emp.id } });
       return { employeeId: emp.id, matricule: emp.matricule, contractId: contract.id, contractRef: contract.reference };
     });

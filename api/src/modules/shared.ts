@@ -14,6 +14,10 @@ export async function notifyEmployees(db: TenantDb, employeeIds: string[], title
   if (users.length) await db.notification.createMany({ data: users.map((u) => ({ userId: u.id, title, body, link })) });
 }
 
+/** Mandatory hiring trainings (formation de base, équipements de protection, premiers secours). */
+export const TRAININGS = ['BASE', 'EPI', 'PS'] as const;
+export const TRAINING_LABELS: Record<string, string> = { BASE: 'Formation de base', EPI: 'EPI — Équipements de protection individuelle', PS: 'PS — Premiers secours' };
+
 export async function getSetting<T>(db: TenantDb, key: string, fallback: T): Promise<T> {
   const s = await db.setting.findUnique({ where: { key } });
   return (s?.value as T) ?? fallback;

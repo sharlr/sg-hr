@@ -39,7 +39,7 @@ export function serialize(v: unknown, dateOnly?: Set<string>, key?: string): unk
 
 /** Known @db.Date column names across the tenant schema (serialised as YYYY-MM-DD). */
 export const DATE_ONLY = new Set([
-  'birthDate', 'idDocExpiry', 'hireDate', 'exitDate', 'effectiveDate', 'startDate', 'endDate', 'probationEndDate', 'newEndDate', 'date',
+  'birthDate', 'idDocExpiry', 'hireDate', 'seniorityDate', 'exitDate', 'effectiveDate', 'startDate', 'endDate', 'probationEndDate', 'newEndDate', 'date',
   'noticeDate', 'openedAt', 'dueDate', 'validFrom', 'validTo', 'effectiveFrom', 'effectiveTo', 'issuedAt', 'expiresAt', 'assessedAt',
   'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry', 'testDate',
 ]);

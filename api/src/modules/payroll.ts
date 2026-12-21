@@ -20,6 +20,7 @@ import { carryOverVariables } from './payroll-engine';
 import { recordLoanRepayments, undoLoanRepayments } from './loans';
 
 const NewPeriod = z.object({ code: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/), companyId: z.string().uuid().nullable().optional() });
+const PAYMENT_LABELS: Record<string, string> = { TRANSFER: 'Virement', CASH: 'Espèces', CHECK: 'Chèque', MOBILE: 'Paiement mobile' };
 const ManualVar = z.object({ employeeId: z.string().uuid(), rubricCode: z.string().min(1), quantity: z.coerce.number().nullable().optional(), amount: z.coerce.number().nullable().optional(), source: z.enum(['MANUAL', 'ADJUSTMENT', 'ARREAR']).default('MANUAL'), forPeriodCode: z.string().regex(/^\d{4}-\d{2}$/).optional() });
 
 @Injectable()
@@ -250,7 +251,7 @@ export class PayrollService {
     doc.fontSize(8).text(s.status === 'FINAL' ? 'DÉFINITIF' : 'PROVISOIRE', 470, 52);
     doc.fillColor('#000').fontSize(9);
     doc.text(`${e.company.name}`, 40, 115).text(`${e.establishment.name}`).text(`N° CNSS employeur : ${e.company.socialSecurityNo ?? '—'}`);
-    doc.text(`${e.lastName.toUpperCase()} ${e.firstName}`, 320, 115).text(`Matricule : ${e.matricule}`, 320).text(`Emploi : ${e.position?.title ?? '—'}  Catégorie : ${e.category?.code ?? '—'}`, 320).text(`Contrat : ${s.contract.contractType.code} ${s.contract.reference}  Entrée : ${ymd(e.hireDate)}`, 320);
+    doc.text(`${e.lastName.toUpperCase()} ${e.firstName}`, 320, 115).text(`Matricule : ${e.matricule}`, 320).text(`Emploi : ${e.position?.title ?? '—'}  Catégorie : ${e.category?.code ?? '—'}`, 320).text(`Contrat : ${s.contract.contractType.code} ${s.contract.reference}  Entrée : ${ymd(e.hireDate)}`, 320).text(`Ancienneté depuis : ${ymd(e.seniorityDate ?? e.hireDate)}${e.paymentMethod ? `  Paiement : ${PAYMENT_LABELS[e.paymentMethod]}` : ''}`, 320);
     let y = 185;
     const cols = [40, 250, 320, 390, 470];
     doc.rect(40, y, 515, 18).fill('#EAF0F5').fillColor('#142B4A').fontSize(8);
@@ -308,7 +309,9 @@ export class PayrollService {
     this.salary(ctx);
     const p = await this.period(ctx, periodId);
     if (!['APPROVED', 'CLOSED'].includes(p.status)) throw new DomainError('INVALID_STATE', 'Bank transfers require an approved or closed period', 409);
-    const slips = await ctx.db.payslip.findMany({ where: { periodId, net: { gt: 0 } }, include: { employee: { select: { matricule: true, lastName: true, firstName: true, bankName: true, bankAccount: true } } }, orderBy: { employee: { matricule: 'asc' } } });
+    const all = await ctx.db.payslip.findMany({ where: { periodId, net: { gt: 0 } }, include: { employee: { select: { matricule: true, lastName: true, firstName: true, bankName: true, bankAccount: true, paymentMethod: true } } }, orderBy: { employee: { matricule: 'asc' } } });
+    // employees paid in cash, by cheque or mobile money are not part of the bank file
+    const slips = all.filter((s) => (s.employee.paymentMethod ?? 'TRANSFER') === 'TRANSFER');
     const missing = slips.filter((s) => !s.employee.bankAccount).map((s) => s.employee.matricule);
     const ok = slips.filter((s) => s.employee.bankAccount);
     const lines = ['reference;matricule;beneficiaire;banque;compte;montant;devise;libelle'];
@@ -317,7 +320,7 @@ export class PayrollService {
     const total = round2(ok.reduce((t, s) => t + num(s.net), 0));
     const b = await ctx.db.bankTransferBatch.create({ data: { periodId, reference: ref, format: 'CSV_GENERIC (format bancaire à confirmer)', count: ok.length, totalAmount: total, content: lines.join('\n'), createdBy: ctx.user.name } });
     await this.audit.log(ctx, 'GENERATE', 'bankTransferBatch', b.id, null, { periodId, count: ok.length, total, missingBankAccount: missing });
-    return { id: b.id, reference: ref, count: ok.length, total, missingBankAccount: missing };
+    return { id: b.id, reference: ref, count: ok.length, total, missingBankAccount: missing, otherMethods: all.length - slips.length };
   }
 
   async declarations(ctx: Ctx, periodId: string) {

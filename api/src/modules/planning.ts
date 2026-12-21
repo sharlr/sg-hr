@@ -2,7 +2,7 @@ import { Body, Controller, Get, Injectable, Param, Patch, Post, Query } from '@n
 import { ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Prisma } from '../../generated/tenant';
-import { C, Ctx, Perm } from '../common/context';
+import { C, can, Ctx, Perm } from '../common/context';
 import { parse, zDate } from '../common/validation';
 import { DomainError, notFound } from '../common/errors';
 import { AuditService } from '../common/audit.service';
@@ -10,6 +10,7 @@ import { addDays, d, isoWeekday, localToUtc, minutesBetween, utcToLocalHm, ymd }
 import { num } from '../common/num';
 import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
 import { getSetting, notifyEmployees } from './shared';
+import { weekStartOf } from './attendance';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
 
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
@@ -18,11 +19,14 @@ const CreateAssignment = z.object({
   templateId: z.string().uuid().nullable().optional(), startTime: time.optional(), endTime: time.optional(), notes: z.string().max(500).optional(), force: z.boolean().optional(),
 });
 const UpdateAssignment = z.object({ employeeId: z.string().uuid().optional(), postId: z.string().uuid().nullable().optional(), startTime: time.optional(), endTime: time.optional(), notes: z.string().max(500).optional(), reason: z.string().max(500).optional(), force: z.boolean().optional() });
-const Copy = z.object({ fromStart: zDate, fromEnd: zDate, toStart: zDate, siteId: z.string().uuid().optional() });
+/** Chosen posts; null = shifts without a post; absent = everything. */
+const PostIds = z.array(z.string().uuid().nullable()).min(1).optional();
+const inPosts = (ids?: (string | null)[]): Prisma.ScheduleAssignmentWhereInput => (ids ? { OR: [{ postId: { in: ids.filter((x): x is string => !!x) } }, ...(ids.includes(null) ? [{ postId: null }] : [])] } : {});
+const Copy = z.object({ fromStart: zDate, fromEnd: zDate, toStart: zDate, siteId: z.string().uuid().optional(), postIds: PostIds });
 const Publish = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional() });
 const Cycle = z.object({ cycleId: z.string().uuid().optional(), templateId: z.string().uuid().optional(), weekdays: z.array(z.coerce.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6]), employeeIds: z.array(z.string().uuid()).min(1), postId: z.string().uuid().nullable().optional(), from: zDate, to: zDate, offset: z.coerce.number().int().min(0).default(0), stagger: z.coerce.number().int().min(1).optional(), reliefEmployeeId: z.string().uuid().nullable().optional(), dryRun: z.boolean().optional() }).refine((v) => !!v.cycleId !== !!v.templateId, { message: 'cycleId or templateId (exactly one)' });
-const CancelPlanned = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional(), postId: z.string().uuid().optional(), reason: z.string().min(2).max(500) });
-const Swap = z.object({ assignmentId: z.string().uuid(), toEmployeeId: z.string().uuid(), reason: z.string().max(500).optional() });
+const CancelPlanned = z.object({ from: zDate, to: zDate, siteId: z.string().uuid().optional(), postIds: PostIds, reason: z.string().min(2).max(500) });
+const Swap = z.object({ assignmentId: z.string().uuid(), toEmployeeId: z.string().uuid(), toAssignmentId: z.string().uuid().nullable().optional(), reason: z.string().max(500).optional(), force: z.boolean().optional() });
 
 export interface Violation { code: string; message: string }
 
@@ -94,8 +98,7 @@ export class PlanningService {
       const sameDay = await db.scheduleAssignment.findMany({ where: { employeeId, date: day, status: { not: 'CANCELLED' }, ...notMe } });
       const dayTotal = mins + sameDay.reduce((s, a) => s + minutesBetween(a.startAt, a.endAt), 0);
       if (dayTotal > num(rule.maxDailyHours) * 60) v.push({ code: 'MAX_DAILY_HOURS', message: `Daily limit ${rule.maxDailyHours}h exceeded (${(dayTotal / 60).toFixed(1)}h)` });
-      const wd = isoWeekday(day);
-      const weekStart = addDays(day, -(wd - 1));
+      const weekStart = weekStartOf(date); // Saturday → Friday, as for the weekly overtime
       const week = await db.scheduleAssignment.findMany({ where: { employeeId, date: { gte: weekStart, lte: addDays(weekStart, 6) }, status: { not: 'CANCELLED' }, ...notMe } });
       const weekTotal = mins + week.reduce((s, a) => s + minutesBetween(a.startAt, a.endAt), 0);
       if (weekTotal > num(rule.maxWeeklyHours) * 60) v.push({ code: 'MAX_WEEKLY_HOURS', message: `Weekly limit ${rule.maxWeeklyHours}h exceeded (${(weekTotal / 60).toFixed(1)}h)` });
@@ -169,7 +172,7 @@ export class PlanningService {
     const dto = parse(Copy, body);
     const shiftDays = Math.round((d(dto.toStart).getTime() - d(dto.fromStart).getTime()) / 86400000);
     if (shiftDays === 0) throw new DomainError('VALIDATION_FAILED', 'Target period equals source period', 400);
-    const src = await ctx.db.scheduleAssignment.findMany({ where: { date: { gte: d(dto.fromStart), lte: d(dto.fromEnd) }, status: { not: 'CANCELLED' }, employee: employeeScope(ctx.user), ...(dto.siteId ? { post: { siteId: dto.siteId } } : {}) } });
+    const src = await ctx.db.scheduleAssignment.findMany({ where: { date: { gte: d(dto.fromStart), lte: d(dto.fromEnd) }, status: { not: 'CANCELLED' }, employee: employeeScope(ctx.user), ...inPosts(dto.postIds), ...(dto.siteId ? { post: { siteId: dto.siteId } } : {}) } });
     let created = 0;
     const skipped: { employeeId: string; date: string; reason: string }[] = [];
     for (const a of src) {
@@ -225,7 +228,7 @@ export class PlanningService {
   /** Cancels the shifts still PLANNED (not published) in a period — to redo a planning without deleting shifts one by one. */
   async cancelPlanned(ctx: Ctx, body: unknown) {
     const dto = parse(CancelPlanned, body);
-    const where: Prisma.ScheduleAssignmentWhereInput = { date: { gte: d(dto.from), lte: d(dto.to) }, status: 'PLANNED', employee: employeeScope(ctx.user), ...(dto.postId ? { postId: dto.postId } : {}), ...(dto.siteId ? { post: { siteId: dto.siteId } } : {}) };
+    const where: Prisma.ScheduleAssignmentWhereInput = { date: { gte: d(dto.from), lte: d(dto.to) }, status: 'PLANNED', employee: employeeScope(ctx.user), ...inPosts(dto.postIds), ...(dto.siteId ? { post: { siteId: dto.siteId } } : {}) };
     const rows = await ctx.db.scheduleAssignment.findMany({ where, select: { id: true } });
     await ctx.db.$transaction([
       ctx.db.scheduleAssignment.updateMany({ where: { id: { in: rows.map((x) => x.id) } }, data: { status: 'CANCELLED', version: { increment: 1 } } }),
@@ -282,32 +285,72 @@ export class PlanningService {
     return { summary, rows: out };
   }
 
-  async requestSwap(ctx: Ctx, body: unknown) {
-    const dto = parse(Swap, body);
-    const a = await ctx.db.scheduleAssignment.findUnique({ where: { id: dto.assignmentId } });
-    if (!a || a.status === 'CANCELLED') throw notFound('Shift');
-    const s = await ctx.db.shiftSwap.create({ data: { assignmentId: a.id, fromEmployeeId: a.employeeId, toEmployeeId: dto.toEmployeeId, reason: dto.reason } });
-    await this.audit.log(ctx, 'CREATE', 'shiftSwap', s.id, null, dto);
-    return s;
+  /** Employees who can take the shift, with their own shifts of the surrounding days (to exchange one for the other). */
+  async swapOptions(ctx: Ctx, id: string) {
+    const a = await ctx.db.scheduleAssignment.findFirst({ where: { id, employee: employeeScope(ctx.user) } });
+    if (!a) throw notFound('Shift');
+    const rows = await ctx.db.employee.findMany({
+      where: { AND: [employeeScope(ctx.user)], deletedAt: null, status: 'ACTIVE', id: { not: a.employeeId } }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+      select: { id: true, matricule: true, lastName: true, firstName: true, assignments: { where: { status: { not: 'CANCELLED' }, date: { gte: addDays(a.date, -7), lte: addDays(a.date, 7) } }, orderBy: { startAt: 'asc' }, select: { id: true, date: true, startAt: true, endAt: true, post: { select: { code: true } } } } },
+    });
+    return rows.map((e) => ({ id: e.id, label: `${e.lastName} ${e.firstName} (${e.matricule})`, shifts: e.assignments.map((s) => ({ id: s.id, date: ymd(s.date), start: utcToLocalHm(s.startAt), end: utcToLocalHm(s.endAt), post: s.post?.code ?? null, overlaps: s.startAt < a.endAt && s.endAt > a.startAt })) }));
   }
 
-  /** Approved swap: original shift is cancelled (kept as history) and a new shift is created for the other employee. */
-  async decideSwap(ctx: Ctx, id: string, approve: boolean) {
+  async swaps(ctx: Ctx) {
+    const rows = await ctx.db.shiftSwap.findMany({ orderBy: { createdAt: 'desc' }, take: 50 });
+    const emps = new Map((await ctx.db.employee.findMany({ where: { id: { in: rows.flatMap((s) => [s.fromEmployeeId, s.toEmployeeId]) } }, select: { id: true, matricule: true, lastName: true, firstName: true } })).map((e) => [e.id, `${e.lastName} ${e.firstName} (${e.matricule})`]));
+    const shifts = new Map((await ctx.db.scheduleAssignment.findMany({ where: { id: { in: rows.flatMap((s) => [s.assignmentId, ...(s.toAssignmentId ? [s.toAssignmentId] : [])]) } }, include: { post: { select: { code: true } } } })).map((x) => [x.id, { date: ymd(x.date), start: utcToLocalHm(x.startAt), end: utcToLocalHm(x.endAt), post: x.post?.code ?? null }]));
+    return serialize(rows.map((s) => ({ ...s, from: emps.get(s.fromEmployeeId), to: emps.get(s.toEmployeeId), shift: shifts.get(s.assignmentId) ?? null, inReturn: s.toAssignmentId ? shifts.get(s.toAssignmentId) ?? null : null })));
+  }
+
+  /** Loads both sides of a swap and refuses what can never be exchanged; returns the working-time violations. */
+  private async checkSwap(ctx: Ctx, s: { assignmentId: string; toEmployeeId: string; toAssignmentId?: string | null }, force?: boolean) {
+    const shift = async (id: string) => {
+      const x = await ctx.db.scheduleAssignment.findFirst({ where: { id, status: { not: 'CANCELLED' }, employee: employeeScope(ctx.user) }, include: { events: { where: { status: { notIn: ['SUPERSEDED', 'REJECTED'] } }, take: 1 } } });
+      if (!x) throw notFound('Shift');
+      if (x.events.length) throw new DomainError('SHIFT_HAS_FACTS', `La vacation du ${ymd(x.date)} a déjà été contrôlée : elle ne peut plus être échangée`, 409);
+      return x;
+    };
+    const a = await shift(s.assignmentId);
+    const b = s.toAssignmentId ? await shift(s.toAssignmentId) : null;
+    if (a.employeeId === s.toEmployeeId || (b && b.employeeId !== s.toEmployeeId)) throw new DomainError('INVALID_REFERENCE', 'The shifts do not belong to the two employees', 400);
+    // each agent gives their own shift away, so it no longer counts against them
+    const v = [...(await this.checkConstraints(ctx.db, s.toEmployeeId, ymd(a.date), a.startAt, a.endAt, b?.id)), ...(b ? await this.checkConstraints(ctx.db, a.employeeId, ymd(b.date), b.startAt, b.endAt, a.id) : [])];
+    const blocking = v.filter((x) => x.code === 'SHIFT_OVERLAP' || x.code === 'EMPLOYEE_EXITED' || !force);
+    return { a, b, v, blocking };
+  }
+
+  /** Swap request; applied at once when the user is allowed to approve it. */
+  async requestSwap(ctx: Ctx, body: unknown) {
+    const dto = parse(Swap, body);
+    const { a, v, blocking } = await this.checkSwap(ctx, dto, dto.force);
+    if (blocking.length) throw new DomainError('PLANNING_CONSTRAINT', blocking.map((x) => x.message).join('; '), 409, v);
+    const s = await ctx.db.shiftSwap.create({ data: { assignmentId: a.id, fromEmployeeId: a.employeeId, toEmployeeId: dto.toEmployeeId, toAssignmentId: dto.toAssignmentId ?? null, reason: dto.reason } });
+    await this.audit.log(ctx, 'CREATE', 'shiftSwap', s.id, null, dto);
+    if (!can(ctx.user, 'planning.validate')) return { id: s.id, status: 'REQUESTED' };
+    await this.decideSwap(ctx, s.id, true, dto.force);
+    return { id: s.id, status: 'APPROVED' };
+  }
+
+  /** Approved swap: original shifts are cancelled (kept as history) and new shifts are created for the other employee. */
+  async decideSwap(ctx: Ctx, id: string, approve: boolean, force?: boolean) {
     const s = await ctx.db.shiftSwap.findUnique({ where: { id } });
     if (!s || s.status !== 'REQUESTED') throw new DomainError('INVALID_STATE', 'Swap not pending', 409);
     if (!approve) {
       await ctx.db.shiftSwap.update({ where: { id }, data: { status: 'REJECTED', decidedBy: ctx.user.name } });
       return { ok: true };
     }
-    const a = await ctx.db.scheduleAssignment.findUniqueOrThrow({ where: { id: s.assignmentId } });
-    const v = await this.checkConstraints(ctx.db, s.toEmployeeId, ymd(a.date), a.startAt, a.endAt, a.id);
-    if (v.length) throw new DomainError('PLANNING_CONSTRAINT', v.map((x) => x.message).join('; '), 409, v);
+    const { a, b, v, blocking } = await this.checkSwap(ctx, s, force);
+    if (blocking.length) throw new DomainError('PLANNING_CONSTRAINT', blocking.map((x) => x.message).join('; '), 409, v);
+    if (a.employeeId !== s.fromEmployeeId) throw new DomainError('INVALID_STATE', 'The shift has been reassigned since the request', 409);
     await ctx.db.$transaction(async (tx) => {
-      await tx.scheduleAssignment.update({ where: { id: a.id }, data: { status: 'CANCELLED', version: a.version + 1, changes: { create: { changeType: 'SWAP', oldValues: { employeeId: a.employeeId }, newValues: { swappedTo: s.toEmployeeId, swapId: id }, by: ctx.user.name } } } });
-      await tx.scheduleAssignment.create({ data: { employeeId: s.toEmployeeId, postId: a.postId, templateId: a.templateId, date: a.date, startAt: a.startAt, endAt: a.endAt, status: a.status, createdBy: ctx.user.name, changes: { create: { changeType: 'SWAP', newValues: { swappedFrom: a.employeeId, swapId: id }, by: ctx.user.name } } } });
+      const moves: [typeof a, string][] = [[a, s.toEmployeeId], ...(b ? [[b, s.fromEmployeeId] as [typeof a, string]] : [])];
+      // both shifts are released first: they may overlap
+      for (const [x, employeeId] of moves) await tx.scheduleAssignment.update({ where: { id: x.id }, data: { status: 'CANCELLED', version: x.version + 1, changes: { create: { changeType: 'SWAP', oldValues: { employeeId: x.employeeId }, newValues: { swappedTo: employeeId, swapId: id }, by: ctx.user.name } } } });
+      for (const [x, employeeId] of moves) await tx.scheduleAssignment.create({ data: { employeeId, postId: x.postId, templateId: x.templateId, date: x.date, startAt: x.startAt, endAt: x.endAt, notes: x.notes, status: x.status, createdBy: ctx.user.name, changes: { create: { changeType: 'SWAP', newValues: { swappedFrom: x.employeeId, swapId: id, forcedViolations: v.map((y) => y.code) }, by: ctx.user.name } } } });
       await tx.shiftSwap.update({ where: { id }, data: { status: 'APPROVED', decidedBy: ctx.user.name } });
     });
-    await notifyEmployees(ctx.db, [s.fromEmployeeId, s.toEmployeeId], 'Échange de poste approuvé', `Poste du ${ymd(a.date)}`, '/planning/schedule');
+    await notifyEmployees(ctx.db, [s.fromEmployeeId, s.toEmployeeId], 'Échange de poste approuvé', `Poste du ${ymd(a.date)}${b ? ` contre poste du ${ymd(b.date)}` : ''}`, '/planning/schedule');
     await this.audit.log(ctx, 'APPROVE', 'shiftSwap', id);
     return { ok: true };
   }
@@ -333,6 +376,8 @@ export class PlanningController {
   @Get('fte') @Perm('planning.view') fte(@C() ctx: Ctx) { return this.svc.fte(ctx); }
   @Post('publish') @Perm('planning.validate') publish(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.publish(ctx, b); }
   @Get('coverage') @Perm('planning.view') coverage(@C() ctx: Ctx, @Query() q: { from: string; to: string; siteId?: string; clientId?: string }) { return this.svc.coverage(ctx, q); }
+  @Get('swaps') @Perm('planning.view') swaps(@C() ctx: Ctx) { return this.svc.swaps(ctx); }
+  @Get('assignments/:id/swap-options') @Perm('planning.create') swapOptions(@C() ctx: Ctx, @Param('id') id: string) { return this.svc.swapOptions(ctx, id); }
   @Post('swaps') @Perm('planning.create') swap(@C() ctx: Ctx, @Body() b: unknown) { return this.svc.requestSwap(ctx, b); }
-  @Post('swaps/:id/decide') @Perm('planning.validate') decide(@C() ctx: Ctx, @Param('id') id: string, @Body() b: { approve: boolean }) { return this.svc.decideSwap(ctx, id, !!b?.approve); }
+  @Post('swaps/:id/decide') @Perm('planning.validate') decide(@C() ctx: Ctx, @Param('id') id: string, @Body() b: { approve: boolean; force?: boolean }) { return this.svc.decideSwap(ctx, id, !!b?.approve, b?.force === true); }
 }

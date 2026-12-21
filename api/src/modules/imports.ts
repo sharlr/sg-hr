@@ -55,7 +55,7 @@ const SYNONYMS: Record<string, string[]> = {
   matricule: ['matricule', 'employee number', 'employeenumber', 'id', 'no'], lastName: ['nom', 'lastname', 'last name', 'surname'], firstName: ['prenom', 'firstname', 'first name'],
   phone: ['telephone', 'tel', 'phone'], email: ['email', 'mail', 'courriel'], baseSalary: ['salaire', 'salaire de base', 'basesalary', 'salary'], bankName: ['banque', 'bank'], bankAccount: ['compte', 'rib', 'iban', 'bankaccount', 'account'],
   rubricCode: ['rubrique', 'code rubrique', 'rubriccode', 'item', 'element'], quantity: ['quantite', 'qte', 'quantity', 'heures', 'hours', 'jours'], amount: ['montant', 'amount', 'valeur'], forPeriodCode: ['periode rappel', 'forperiod', 'forperiodcode'],
-  hireDate: ['date embauche', 'hiredate'], birthDate: ['date naissance', 'birthdate'], address: ['adresse', 'address'],
+  hireDate: ['date embauche', 'date premiere embauche', 'hiredate'], seniorityDate: ['date anciennete', 'senioritydate'], birthDate: ['date naissance', 'birthdate'], address: ['adresse', 'address'],
 };
 const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9 ]/g, '').trim();
 

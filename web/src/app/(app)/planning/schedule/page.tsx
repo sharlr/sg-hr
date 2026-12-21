@@ -6,7 +6,7 @@ import { api } from '@/lib/api';
 import { addDaysStr, todayStr, useFetch } from '@/lib/hooks';
 import { useSession } from '@/lib/session';
 import { Badge, Button, Card, Checkbox, DataTable, Drawer, Empty, ErrorState, Field, Input, Loading, PageHeader, Select, StatusBadge, Tabs, useToast } from '@/components/ui';
-import { RefSelect, ResourceView } from '@/components/resource';
+import { RefSelect } from '@/components/resource';
 import { Guard } from '@/components/shell';
 
 // weeks run Saturday → Friday (client rule, same as the weekly overtime)
@@ -29,7 +29,9 @@ export default function Schedule() {
   const [form, setForm] = useState<any>(null);
   const [sel, setSel] = useState<any>(null);
   const [hist, setHist] = useState<any[] | null>(null);
-  const [tool, setTool] = useState<'copy' | 'cycle' | 'publish' | null>(null);
+  const [tool, setTool] = useState<'copy' | 'cycle' | 'publish' | 'cancel' | null>(null);
+  const [swap, setSwap] = useState<any>(null);
+  const [swapK, setSwapK] = useState(0);
   const [tp, setTp] = useState<any>({});
   const [warn, setWarn] = useState<any[] | null>(null);
   const days = useMemo(() => { const out: string[] = []; for (let d = range.from; d <= range.to; d = addDaysStr(d, 1)) out.push(d); return out; }, [range]);
@@ -48,10 +50,15 @@ export default function Schedule() {
     }
   };
   const preview = async () => { try { setTp({ ...tp, _preview: await api.post('planning/generate-cycle', { ...cycleBody(tp), dryRun: true }) }); } catch (e) { toast.error(e); } };
-  const cancelPlanned = async () => { const reason = prompt(`${t('p.plan.cancelPlanned')} — ${fmt.date(range.from)} → ${fmt.date(range.to)}\n${t('c.reason')} :`); if (!reason) return; try { const r = await api.post('planning/cancel-planned', { from: range.from, to: range.to, siteId: siteId || undefined, reason }); toast.push(`${t('c.done')} — ${r.cancelled}`); reload(); } catch (e) { toast.error(e); } };
+  // posts (null = shifts without a post) of the displayed period, with the number of shifts concerned by the tool
+  const pickable = (rows: any[]) => { const m = new Map<string | null, { id: string | null; label: string; n: number }>(); rows.forEach((a) => { const id = a.post?.id ?? null; const x = m.get(id) ?? { id, label: a.post ? `${a.post.code} — ${a.post.name} (${a.post.site?.name ?? ''})` : t('p.plan.noPost'), n: 0 }; x.n++; m.set(id, x); }); return [...m.values()].sort((a, b) => a.label.localeCompare(b.label)); };
+  const choices = pickable((data ?? []).filter((a) => tool !== 'cancel' || a.status === 'PLANNED'));
+  const picked: (string | null)[] = tp.postIds ?? [];
+  const pickedCount = choices.filter((c) => picked.includes(c.id)).reduce((s, c) => s + c.n, 0);
   const runTool = async () => {
     try {
-      if (tool === 'copy') { const r = await api.post('planning/copy', { fromStart: range.from, fromEnd: range.to, toStart: tp.toStart, siteId: siteId || undefined }); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
+      if (tool === 'copy') { const r = await api.post('planning/copy', { fromStart: range.from, fromEnd: range.to, toStart: tp.toStart, siteId: siteId || undefined, postIds: picked }); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}`, r.skipped.length ? 'warn' : 'ok'); }
+      if (tool === 'cancel') { const r = await api.post('planning/cancel-planned', { from: range.from, to: range.to, siteId: siteId || undefined, postIds: picked, reason: tp.reason }); toast.push(`${t('c.done')} — ${r.cancelled}`); }
       if (tool === 'publish') { const r = await api.post('planning/publish', { from: range.from, to: range.to, siteId: siteId || undefined }); toast.push(`${t('e.PUBLISHED')}: ${r.published}`); }
       if (tool === 'cycle') { const r = await api.post('planning/generate-cycle', cycleBody(tp)); toast.push(`${t('c.done')} — ${r.created} / ⚠ ${r.skipped.length}${r.uncovered?.length ? ` / ${t('p.plan.uncovered')} ${r.uncovered.length}` : ''}`, r.skipped.length || r.uncovered?.length ? 'warn' : 'ok'); }
       setTool(null); setTp({}); reload();
@@ -66,9 +73,8 @@ export default function Schedule() {
   return (
     <Guard perm="planning.view">
       <PageHeader title={t('nav.schedule')} crumbs={[{ label: t('nav.g.ops') }, { label: t('nav.schedule') }]} actions={can('planning.create') && <>
-        <Button size="sm" icon={<Copy className="h-4 w-4" />} onClick={() => { setTool('copy'); setTp({ toStart: addDaysStr(range.from, days.length) }); }}>{t('p.plan.copy')}</Button>
-
-        {can('planning.update') && <Button size="sm" variant="ghost" onClick={cancelPlanned}>✗ {t('p.plan.cancelPlanned')}</Button>}
+        <Button size="sm" icon={<Copy className="h-4 w-4" />} onClick={() => { setTool('copy'); setTp({ toStart: addDaysStr(range.from, days.length), postIds: [] }); }}>{t('p.plan.copy')}</Button>
+        {can('planning.update') && <Button size="sm" variant="ghost" onClick={() => { setTool('cancel'); setTp({ postIds: [] }); }}>✗ {t('p.plan.cancelPlanned')}</Button>}
         {can('planning.validate') && <Button size="sm" variant="teal" icon={<Send className="h-4 w-4" />} onClick={() => setTool('publish')}>{t('p.plan.publish')}</Button>}
         <Button size="sm" icon={<Plus className="h-4 w-4" />} onClick={() => setForm({ date: anchor })}>{t('p.plan.addShift')}</Button>
         <Button size="sm" variant="primary" icon={<CalendarPlus className="h-4 w-4" />} onClick={openNew}>{t('p.plan.new')}</Button>
@@ -93,7 +99,7 @@ export default function Schedule() {
 
       <Drawer open={!!sel} onClose={() => { setSel(null); setHist(null); }} title={sel ? `${sel.employee.lastName} ${sel.employee.firstName} — ${fmt.date(sel.date)}` : ''} footer={sel && <>
         <Button onClick={async () => setHist(await api.get(`planning/assignments/${sel.id}/history`))}>{t('c.history')}</Button>
-        {can('planning.create') && <Button onClick={async () => { const to = prompt('Matricule ?'); if (!to) return; try { const e = (await api.get<any[]>('r/employees/options', { q: to }))[0]; if (!e) throw new Error('?'); await api.post('planning/swaps', { assignmentId: sel.id, toEmployeeId: e.id, reason: 'Échange' }); toast.push(t('c.done')); } catch (e) { toast.error(e); } }}>{t('p.plan.swap')}</Button>}
+        {can('planning.create') && <Button onClick={() => { setSwap(sel); setSel(null); }}>⇄ {t('p.plan.swap')}</Button>}
         {can('planning.update') && <Button variant="danger" onClick={async () => { const reason = prompt(t('c.reason')) ?? undefined; try { await api.post(`planning/assignments/${sel.id}/cancel`, { reason }); setSel(null); reload(); } catch (e) { toast.error(e); } }}>{t('c.cancel')} vacation</Button>}
         {can('planning.update') && <Button variant="primary" onClick={() => { setForm({ id: sel.id, employeeId: sel.employee.id, postId: sel.post?.id, startTime: sel.startLocal, endTime: sel.endLocal, date: sel.date, notes: sel.notes }); setSel(null); }}>{t('c.edit')}</Button>}
       </>}>
@@ -114,25 +120,82 @@ export default function Schedule() {
         </div>}
       </Drawer>
 
-      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cycle' ? t('p.plan.new') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button>{tool === 'cycle' && <Button onClick={preview}>👁 {t('p.plan.preview')}</Button>}<Button variant="primary" disabled={tool === 'cycle' && !tp._preview} title={tool === 'cycle' && !tp._preview ? t('p.plan.previewFirst') : undefined} onClick={runTool}>{tool === 'cycle' ? t('p.plan.create') : t('c.run')}</Button></>}>
+      <Drawer open={!!tool} onClose={() => setTool(null)} title={tool === 'copy' ? t('p.plan.copy') : tool === 'cancel' ? t('p.plan.cancelPlanned') : tool === 'cycle' ? t('p.plan.new') : t('p.plan.publish')} footer={<><Button onClick={() => setTool(null)}>{t('c.cancel')}</Button>{tool === 'cycle' && <Button onClick={preview}>👁 {t('p.plan.preview')}</Button>}<Button variant={tool === 'cancel' ? 'danger' : 'primary'} disabled={(tool === 'cycle' && !tp._preview) || ((tool === 'copy' || tool === 'cancel') && !pickedCount) || (tool === 'cancel' && (tp.reason ?? '').trim().length < 2)} title={tool === 'cycle' && !tp._preview ? t('p.plan.previewFirst') : undefined} onClick={runTool}>{tool === 'cycle' ? t('p.plan.create') : tool === 'copy' ? `${t('p.plan.copyN')} (${pickedCount})` : tool === 'cancel' ? `${t('p.plan.cancelN')} (${pickedCount})` : t('c.run')}</Button></>}>
         <div className="space-y-3 text-sm">
-          {tool === 'copy' && <><p>{t('c.from')} {fmt.date(range.from)} → {fmt.date(range.to)}{siteId && ` · ${t('f.siteId')}`}</p><Field label="Vers / Target start"><Input type="date" value={tp.toStart ?? ''} onChange={(e) => setTp({ ...tp, toStart: e.target.value })} /></Field><p className="text-xs text-slate-500">Les conflits (chevauchement, congés, limites légales) sont ignorés et listés.</p></>}
+          {tool === 'copy' && <><p>{t('c.from')} {fmt.date(range.from)} → {fmt.date(range.to)}{siteId && ` · ${t('f.siteId')}`}</p><Field label="Vers / Target start"><Input type="date" value={tp.toStart ?? ''} onChange={(e) => setTp({ ...tp, toStart: e.target.value })} /></Field><PostPicker choices={choices} value={picked} onChange={(postIds) => setTp({ ...tp, postIds })} /><p className="text-xs text-slate-500">Les conflits (chevauchement, congés, limites légales) sont ignorés et listés.</p></>}
+          {tool === 'cancel' && <><p>{fmt.date(range.from)} → {fmt.date(range.to)}. {t('p.plan.cancelHelp')}</p><PostPicker choices={choices} value={picked} onChange={(postIds) => setTp({ ...tp, postIds })} /><Field label={t('c.reason')} required><Input value={tp.reason ?? ''} onChange={(e) => setTp({ ...tp, reason: e.target.value })} /></Field></>}
           {tool === 'publish' && <p>{t('p.plan.publish')} : {fmt.date(range.from)} → {fmt.date(range.to)}. Les salariés concernés sont notifiés.</p>}
           {tool === 'cycle' && <NewPlanning tp={tp} setTp={setTp} />}
         </div>
       </Drawer>
-      <div className="mt-4"><SwapList /></div>
+      {swap && <SwapDrawer shift={swap} onClose={() => setSwap(null)} onDone={() => { setSwap(null); setSwapK((k) => k + 1); reload(); }} />}
+      <div className="mt-4"><SwapList key={swapK} onDone={reload} /></div>
     </Guard>
   );
 }
 
-function SwapList() {
+/** Which posts the copy / cancellation applies to. */
+function PostPicker({ choices, value, onChange }: { choices: { id: string | null; label: string; n: number }[]; value: (string | null)[]; onChange: (v: (string | null)[]) => void }) {
   const { t } = useI18n();
+  const [q, setQ] = useState('');
+  const shown = choices.filter((c) => c.label.toLowerCase().includes(q.trim().toLowerCase()));
+  const all = shown.length > 0 && shown.every((c) => value.includes(c.id));
+  if (!choices.length) return <Empty />;
+  return <div>
+    <p className="mb-1 font-medium text-slate-700">{t('p.plan.choosePosts')}</p>
+    <div className="rounded-md border border-slate-200">
+      <div className="flex items-center gap-3 border-b p-2"><Input placeholder={t('c.search')} aria-label={t('c.search')} value={q} onChange={(e) => setQ(e.target.value)} /><span className="shrink-0"><Checkbox label={t('p.plan.allPosts')} checked={all} onChange={(v: boolean) => onChange(v ? [...new Set([...value, ...shown.map((c) => c.id)])] : value.filter((x) => !shown.some((c) => c.id === x)))} /></span></div>
+      <div className="max-h-72 space-y-1 overflow-auto p-2">{shown.map((c) => <div key={c.id ?? '-'} className="flex items-center justify-between gap-2"><Checkbox label={c.label} checked={value.includes(c.id)} onChange={(v: boolean) => onChange(v ? [...value, c.id] : value.filter((x) => x !== c.id))} /><Badge>{c.n}</Badge></div>)}</div>
+    </div>
+  </div>;
+}
+
+/** Give the shift to another employee, or exchange it for one of theirs. */
+function SwapDrawer({ shift, onClose, onDone }: { shift: any; onClose: () => void; onDone: () => void }) {
+  const { t, fmt } = useI18n();
+  const toast = useToast();
+  const { data, error, reload } = useFetch<any[]>(`planning/assignments/${shift.id}/swap-options`);
+  const [q, setQ] = useState('');
+  const [to, setTo] = useState<any>(null);
+  const [ret, setRet] = useState('');
+  const [warn, setWarn] = useState<any[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const pick = (e: any) => { setTo(e); setWarn(null); setRet(e.shifts.find((s: any) => s.overlaps)?.id ?? ''); };
+  const line = (s: any) => `${fmt.date(s.date)} ${s.start}–${s.end}${s.post ? ` · ${s.post}` : ''}`;
+  const submit = async (force: boolean) => {
+    setBusy(true);
+    try {
+      const r = await api.post<{ status: string }>('planning/swaps', { assignmentId: shift.id, toEmployeeId: to.id, toAssignmentId: ret || null, reason: 'Échange', force });
+      toast.push(r.status === 'APPROVED' ? t('p.plan.swapDone') : t('p.plan.swapRequested')); onDone();
+    } catch (e: any) { if (e.code === 'PLANNING_CONSTRAINT' && Array.isArray(e.details)) setWarn(e.details); toast.error(e); } finally { setBusy(false); }
+  };
+  const rows = (data ?? []).filter((e) => e.label.toLowerCase().includes(q.trim().toLowerCase()));
+  const blocked = warn?.some((w) => ['SHIFT_OVERLAP', 'EMPLOYEE_EXITED'].includes(w.code));
+  return <Drawer open onClose={onClose} title={`${t('p.plan.swap')} — ${shift.employee.lastName} ${shift.employee.firstName}`} footer={<><Button onClick={onClose}>{t('c.cancel')}</Button>{warn && !blocked && <Button variant="danger" loading={busy} onClick={() => submit(true)}>{t('p.plan.force')}</Button>}<Button variant="primary" loading={busy} disabled={!to} onClick={() => submit(false)}>{ret ? t('p.plan.swapBoth') : t('p.plan.swapGive')}</Button></>}>
+    <div className="space-y-3 text-sm">
+      <p className="rounded bg-pale p-2 text-xs text-navy">{fmt.date(shift.date)} {shift.startLocal}–{shift.endLocal}{shift.post ? ` · ${shift.post.code} — ${shift.post.name}` : ''}</p>
+      {error ? <ErrorState error={error} onRetry={reload} /> : !data ? <Loading /> : <div><p className="mb-1 font-medium text-slate-700">{t('p.plan.swapWith')}</p>
+        <Input placeholder={t('c.search')} aria-label={t('c.search')} value={q} onChange={(e) => setQ(e.target.value)} />
+        <div className="mt-1 max-h-72 divide-y overflow-auto rounded-md border border-slate-200">{!rows.length ? <Empty /> : rows.map((e) => { const day = e.shifts.filter((s: any) => s.date === shift.date); return <button key={e.id} type="button" aria-pressed={to?.id === e.id} onClick={() => pick(e)} className={`flex w-full items-center justify-between gap-2 px-2 py-1.5 text-start ${to?.id === e.id ? 'bg-teal-50 font-medium text-teal-800' : 'hover:bg-pale'}`}><span>{e.label}</span><span className="shrink-0 text-xs">{day.length ? <span className="text-slate-500">{day.map((s: any) => `${s.start}–${s.end}${s.post ? ` ${s.post}` : ''}`).join(', ')}</span> : <Badge tone="ok">{t('p.plan.free')}</Badge>}</span></button>; })}</div>
+      </div>}
+      {to && <Field label={`${t('p.plan.swapReturn')} — ${to.label}`} hint={t('p.plan.swapReturnHint')}><Select value={ret} onChange={(e) => { setRet(e.target.value); setWarn(null); }} placeholder={t('p.plan.swapNoReturn')} options={to.shifts.map((s: any) => ({ value: s.id, label: line(s) }))} /></Field>}
+      {warn && <div role="alert" className="rounded border border-amber-100 bg-amber-50 p-2 text-xs text-amber-700">{warn.map((w, i) => <p key={i}>⚠ {w.message}</p>)}</div>}
+    </div>
+  </Drawer>;
+}
+
+function SwapList({ onDone }: { onDone: () => void }) {
+  const { t, fmt } = useI18n();
   const { can } = useSession();
   const toast = useToast();
-  return <ResourceView name="shift-swaps" title={t('p.plan.swap')} hideFilters extraActions={(r, reload) => r.status === 'REQUESTED' && can('planning.validate') ? <>
-    <Button size="sm" variant="ghost" onClick={() => api.post(`planning/swaps/${r.id}/decide`, { approve: true }).then(reload).catch(toast.error)}>✓</Button>
-    <Button size="sm" variant="ghost" onClick={() => api.post(`planning/swaps/${r.id}/decide`, { approve: false }).then(reload).catch(toast.error)}>✗</Button></> : null} />;
+  const { data, reload } = useFetch<any[]>('planning/swaps');
+  const decide = async (id: string, approve: boolean) => { try { await api.post(`planning/swaps/${id}/decide`, { approve }); toast.push(t('c.done')); reload(); onDone(); } catch (e) { toast.error(e); } };
+  const s = (x: any) => (x ? `${fmt.date(x.date)} ${x.start}–${x.end}${x.post ? ` · ${x.post}` : ''}` : '—');
+  return <Card pad={false} title={t('p.plan.swaps')}>{!data?.length ? <Empty /> : <DataTable dense rows={data} cols={[
+    { key: 'from', label: t('f.fromEmployeeId') }, { key: 'shift', label: t('p.plan.swapGiven'), render: (r: any) => s(r.shift) }, { key: 'to', label: t('f.toEmployeeId') }, { key: 'inReturn', label: t('p.plan.swapReturn'), render: (r: any) => s(r.inReturn) },
+    { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> },
+    { key: 'a', label: '', render: (r: any) => r.status === 'REQUESTED' && can('planning.validate') && <span className="flex gap-1"><Button size="sm" variant="ghost" aria-label={t('p.plan.swapAccept')} onClick={() => decide(r.id, true)}>✓</Button><Button size="sm" variant="ghost" aria-label={t('p.rec.reject')} onClick={() => decide(r.id, false)}>✗</Button></span> },
+  ]} />}</Card>;
 }
 
 const WD = ['p.plan.wd1', 'p.plan.wd2', 'p.plan.wd3', 'p.plan.wd4', 'p.plan.wd5', 'p.plan.wd6', 'p.plan.wd7'];

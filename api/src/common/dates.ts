@@ -13,6 +13,9 @@ export function ymd(x: Date): string {
 export function addDays(x: Date, n: number): Date {
   return new Date(x.getTime() + n * 86400000);
 }
+export function addMonths(x: Date, n: number): Date {
+  return new Date(Date.UTC(x.getUTCFullYear(), x.getUTCMonth() + n, x.getUTCDate()));
+}
 export function daysBetweenInclusive(a: Date, b: Date): number {
   return Math.round((d(b).getTime() - d(a).getTime()) / 86400000) + 1;
 }

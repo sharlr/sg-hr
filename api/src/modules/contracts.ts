@@ -171,7 +171,7 @@ export class ContractsService {
     const exit = d(dto.exitDate);
     const contract = await findCoveringContract(ctx.db, emp.id, exit, exit);
     const monthly = num(contract?.baseSalary ?? emp.baseSalary);
-    const seniority = round2(daysBetweenInclusive(emp.hireDate, exit) / 365.25);
+    const seniority = round2(daysBetweenInclusive(emp.seniorityDate ?? emp.hireDate, exit) / 365.25);
     const asOf = exit;
     const param = async (code: string, fb: number) => {
       const p = await ctx.db.payrollParameter.findFirst({ where: { code, effectiveFrom: { lte: asOf } }, orderBy: { effectiveFrom: 'desc' } });
