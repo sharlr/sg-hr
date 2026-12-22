@@ -1,6 +1,6 @@
 /** Unit tests for pure calculation services (no database). */
 import { Prisma, PayrollRubric } from '../generated/tenant';
-import { computePayslip, progressiveTax, loanDue, loanRemaining } from '../src/modules/payroll-engine';
+import { computePayslip, seniorityRate, progressiveTax, loanDue, loanRemaining } from '../src/modules/payroll-engine';
 import { projectSchedule } from '../src/modules/loans';
 import { compare, nightMinutes, weeklyOvertimeSplit, weekStartOf } from '../src/modules/attendance';
 import { planCycle, slotHours } from '../src/modules/planning';
@@ -186,5 +186,17 @@ describe('client feedback rules', () => {
     expect(r.lines.find((l) => l.rubricCode === 'PRIME_ANC')?.amount).toBe(10500);
     expect(r.otherDeductions).toBe(20000);
     expect(r.lines.find((l) => l.rubricCode === 'PRET')?.label).toBe('PRET — Prêt auto');
+  });
+  it('seniority bonus: 4% per full 2 years on the base salary, capped at 52%, manual entry wins', () => {
+    const at = new Date('2026-12-31');
+    expect(seniorityRate(new Date('2025-01-01'), at, params())).toBe(0);
+    expect(seniorityRate(new Date('2024-12-31'), at, params())).toBe(0.04);
+    expect(seniorityRate(new Date('2021-01-01'), at, params())).toBeCloseTo(0.08);
+    expect(seniorityRate(new Date('1990-01-01'), at, params())).toBe(0.52);
+    const rs = new Map(rubrics);
+    rs.set('PRIME_ANC', rub('PRIME_ANC', 'EARNING'));
+    const run = (fixed: { rubricCode: string; amount: number }[]) => computePayslip({ employeeId: 'e', contractId: 'c', monthlySalary: 100000, coveredDays: 15, periodDays: 30, fixed, variables: [], rubrics: rs, params: params(), brackets, seniorityRate: 0.08 });
+    expect(run([]).lines.find((l) => l.rubricCode === 'PRIME_ANC')?.amount).toBe(4000);
+    expect(run([{ rubricCode: 'PRIME_ANC', amount: 1234 }]).lines.filter((l) => l.rubricCode === 'PRIME_ANC').map((l) => l.amount)).toEqual([1234]);
   });
 });

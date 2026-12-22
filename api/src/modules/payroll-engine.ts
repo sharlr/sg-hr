@@ -50,6 +50,14 @@ export interface CalcResult {
   employeeContrib: number; employerContrib: number; incomeTax: number; otherDeductions: number; net: number; lines: Line[];
 }
 
+/** Seniority bonus rate at a date: STEP_RATE per full STEP_YEARS since the seniority date, capped (default 4% / 2 years, max 52%). */
+export function seniorityRate(from: Date, at: Date, params: { get: (c: string, fb?: number) => number }) {
+  let years = at.getUTCFullYear() - from.getUTCFullYear();
+  if (at.getUTCMonth() < from.getUTCMonth() || (at.getUTCMonth() === from.getUTCMonth() && at.getUTCDate() < from.getUTCDate())) years--;
+  const steps = Math.floor(Math.max(0, years) / (params.get('SENIORITY_STEP_YEARS', 2) || 2));
+  return Math.min(steps * params.get('SENIORITY_STEP_RATE', 0.04), params.get('SENIORITY_MAX_RATE', 0.52));
+}
+
 /** Pure payslip calculation for one employee (no I/O). */
 export function computePayslip(input: {
   employeeId: string; contractId: string; monthlySalary: number; coveredDays: number; periodDays: number;
@@ -61,6 +69,8 @@ export function computePayslip(input: {
   loans?: { id: string; rubricCode: string; amount: number; label?: string }[];
   /** named calculation bases: code → rubric codes summed (used by PERCENT_OF_BASE rubrics with baseCode) */
   bases?: Map<string, string[]>;
+  /** automatic seniority bonus (PRIME_ANC) as a fraction of the base salary; skipped when PRIME_ANC is entered by hand */
+  seniorityRate?: number;
 }): CalcResult {
   const { params, rubrics } = input;
   const daysPerMonth = params.get('DAYS_PER_MONTH', 30);
@@ -84,6 +94,9 @@ export function computePayslip(input: {
     lines.push({ rubricCode: r.code, label: r.label, kind: r.kind, amount: signed(r, f.amount), order: r.displayOrder, source: 'FIXED' });
   }
   const items = [...(input.templateLines ?? []).map((t) => ({ ...t, id: undefined as string | undefined, source: 'TEMPLATE' })), ...input.variables];
+  const ancR = rubrics.get('PRIME_ANC');
+  if (input.seniorityRate && ancR && !input.fixed.some((f) => f.rubricCode === 'PRIME_ANC') && !items.some((v) => v.rubricCode === 'PRIME_ANC'))
+    lines.push({ rubricCode: 'PRIME_ANC', label: ancR.label, kind: ancR.kind, base, rate: input.seniorityRate, amount: signed(ancR, base * input.seniorityRate), order: ancR.displayOrder, source: 'SENIORITY' });
   const percentItems: typeof items = [];
   for (const v of items) {
     const r = rb(v.rubricCode);
@@ -214,7 +227,7 @@ export async function calculatePeriod(db: TenantDb, periodId: string, by: string
     const loans = (loansByEmp.get(e.id) ?? []).filter((l) => !l.suspended || leaving).map((l) => ({ id: l.id, rubricCode: l.rubricCode, label: l.label, amount: loanDue(l.remaining, l.installment, leaving) })).filter((l) => l.amount > 0);
     let r: CalcResult;
     try {
-      r = computePayslip({ employeeId: e.id, contractId: contract.id, monthlySalary: monthly, coveredDays: covered, periodDays, fixed, variables, rubrics, params, brackets: activeBrackets, itsMethod, templateLines, loans, bases });
+      r = computePayslip({ employeeId: e.id, contractId: contract.id, monthlySalary: monthly, coveredDays: covered, periodDays, fixed, variables, rubrics, params, brackets: activeBrackets, itsMethod, templateLines, loans, bases, seniorityRate: seniorityRate(e.seniorityDate ?? e.hireDate, end, params) });
     } catch (err) {
       anomalies.push({ type: 'CALCULATION_ERROR', severity: 'CRITICAL', employeeId: e.id, message: `${e.matricule}: ${(err as Error).message}` });
       continue;
