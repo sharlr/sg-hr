@@ -2,7 +2,7 @@ import { Body, Controller, Get, Injectable, Param, Post, Query } from '@nestjs/c
 import { ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { Prisma } from '../../generated/tenant';
-import { C, Ctx, Perm } from '../common/context';
+import { C, can, Ctx, Perm } from '../common/context';
 import { parse, zDate } from '../common/validation';
 import { DomainError, notFound } from '../common/errors';
 import { AuditService } from '../common/audit.service';
@@ -185,6 +185,33 @@ export class LeaveService {
 }
 
 const FAILED = 'Non admis';
+type SessionFull = Prisma.TrainingSessionGetPayload<{ include: { provider: true } }>;
+
+/** Effect of a validated session on one person (certification, training need, candidate training date), undone when corrected to absent / failed. Returns 1 when a certification is issued. */
+async function applyResult(tx: Prisma.TransactionClient, s: SessionFull, a: { employeeId: string | null; candidateId: string | null }, passed: boolean) {
+  const certName = s.certificationName || (s.kind && TRAINING_LABELS[s.kind]);
+  if (a.employeeId) {
+    if (passed) await tx.trainingNeed.updateMany({ where: { employeeId: a.employeeId, topic: s.kind ? TRAINING_LABELS[s.kind] : { contains: s.title.split(' ')[0], mode: 'insensitive' }, status: { in: ['APPROVED', 'PLANNED'] } }, data: { status: 'DONE' } });
+    if (!certName) return 0;
+    const cert = { employeeId: a.employeeId, name: certName, issuedAt: s.endDate };
+    const has = await tx.certification.findFirst({ where: cert });
+    if (!passed) { if (has) await tx.certification.deleteMany({ where: cert }); return 0; }
+    if (has) return 0;
+    await tx.certification.create({ data: { ...cert, issuer: s.provider?.name, expiresAt: s.validityMonths ? addMonths(s.endDate, s.validityMonths) : null } });
+    return 1;
+  }
+  if (a.candidateId && s.kind) {
+    const at = ymd(s.endDate);
+    for (const app of await tx.application.findMany({ where: { candidateId: a.candidateId, status: { notIn: ['REJECTED', 'HIRED'] } } })) {
+      const tr = (app.trainings ?? {}) as Record<string, string | null>;
+      if (passed ? tr[s.kind] === at : tr[s.kind] !== at) continue;
+      await tx.application.update({ where: { id: app.id }, data: { trainings: { ...tr, [s.kind]: passed ? at : null } } });
+    }
+  }
+  return 0;
+}
+/** A validated session stays correctable by training managers (training.validate). */
+const closedFor = (ctx: Ctx, status: string) => status === 'CANCELLED' || (status === 'COMPLETED' && !can(ctx.user, 'training.validate'));
 
 @Injectable()
 export class TrainingService {
@@ -194,7 +221,7 @@ export class TrainingService {
     const dto = parse(z.object({ employeeIds: z.array(z.string().uuid()).default([]), candidateIds: z.array(z.string().uuid()).default([]) }).refine((v) => v.employeeIds.length + v.candidateIds.length > 0, { message: 'Nobody to enrol' }), body);
     const s = await ctx.db.trainingSession.findUnique({ where: { id: sessionId }, include: { _count: { select: { attendance: true } } } });
     if (!s) throw notFound('Session');
-    if (s.status === 'COMPLETED' || s.status === 'CANCELLED') throw new DomainError('INVALID_STATE', 'Session closed', 409);
+    if (closedFor(ctx, s.status)) throw new DomainError('INVALID_STATE', 'Session closed', 409);
     if (s._count.attendance + dto.employeeIds.length + dto.candidateIds.length > s.capacity) throw new DomainError('CAPACITY_EXCEEDED', `Capacity ${s.capacity} exceeded`, 409);
     const r = await ctx.db.trainingAttendance.createMany({ data: [...dto.employeeIds.map((employeeId) => ({ sessionId, employeeId })), ...dto.candidateIds.map((candidateId) => ({ sessionId, candidateId }))], skipDuplicates: true });
     await notifyEmployees(ctx.db, dto.employeeIds, 'Convocation formation', `${s.title} — ${ymd(s.startDate)}`, '/hr/training');
@@ -204,12 +231,15 @@ export class TrainingService {
 
   async mark(ctx: Ctx, sessionId: string, body: unknown) {
     const dto = parse(z.object({ attendanceId: z.string().uuid(), attended: z.boolean(), result: z.string().max(200).nullable().optional() }), body);
-    const s = await ctx.db.trainingSession.findUnique({ where: { id: sessionId } });
+    const s = await ctx.db.trainingSession.findUnique({ where: { id: sessionId }, include: { provider: true } });
     if (!s) throw notFound('Session');
-    if (s.status === 'COMPLETED') throw new DomainError('INVALID_STATE', 'Session already completed', 409);
-    await ctx.db.trainingAttendance.update({ where: { id: dto.attendanceId, sessionId }, data: { attended: dto.attended, result: dto.result } });
-    await this.audit.log(ctx, 'ATTENDANCE', 'trainingSession', sessionId, null, dto);
-    return { ok: true };
+    if (closedFor(ctx, s.status)) throw new DomainError('INVALID_STATE', 'Session already completed', 409);
+    const issued = await ctx.db.$transaction(async (tx) => {
+      const a = await tx.trainingAttendance.update({ where: { id: dto.attendanceId, sessionId }, data: { attended: dto.attended, result: dto.result } });
+      return s.status === 'COMPLETED' ? applyResult(tx, s, a, a.attended && a.result !== FAILED) : 0;
+    });
+    await this.audit.log(ctx, s.status === 'COMPLETED' ? 'CORRECT_ATTENDANCE' : 'ATTENDANCE', 'trainingSession', sessionId, null, dto);
+    return { ok: true, certificationsIssued: issued };
   }
 
   /**
@@ -223,21 +253,7 @@ export class TrainingService {
     let issued = 0;
     await ctx.db.$transaction(async (tx) => {
       await tx.trainingSession.update({ where: { id: sessionId }, data: { status: 'COMPLETED' } });
-      const passed = s.attendance.filter((x) => x.attended && x.result !== FAILED);
-      const employeeIds = passed.flatMap((x) => x.employeeId ?? []);
-      const certName = s.certificationName || (s.kind && TRAINING_LABELS[s.kind]);
-      if (certName) {
-        for (const employeeId of employeeIds) {
-          const exp = s.validityMonths ? addMonths(s.endDate, s.validityMonths) : null;
-          await tx.certification.create({ data: { employeeId, name: certName, issuer: s.provider?.name, issuedAt: s.endDate, expiresAt: exp } });
-          issued++;
-        }
-      }
-      if (s.kind) {
-        const apps = await tx.application.findMany({ where: { candidateId: { in: passed.filter((x) => !x.employeeId).flatMap((x) => x.candidateId ?? []) }, status: { notIn: ['REJECTED', 'HIRED'] } } });
-        for (const a of apps) await tx.application.update({ where: { id: a.id }, data: { trainings: { ...((a.trainings ?? {}) as object), [s.kind]: ymd(s.endDate) } } });
-      }
-      await tx.trainingNeed.updateMany({ where: { employeeId: { in: employeeIds }, topic: s.kind ? TRAINING_LABELS[s.kind] : { contains: s.title.split(' ')[0], mode: 'insensitive' }, status: { in: ['APPROVED', 'PLANNED'] } }, data: { status: 'DONE' } });
+      for (const a of s.attendance) if (a.attended && a.result !== FAILED) issued += await applyResult(tx, s, a, true);
     });
     await this.audit.log(ctx, 'COMPLETE', 'trainingSession', sessionId, null, { certificationsIssued: issued });
     return { certificationsIssued: issued };

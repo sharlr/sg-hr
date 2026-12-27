@@ -240,7 +240,7 @@ export async function transmitToPayroll(db: TenantDb, periodId: string, by: stri
     const ratio = o.excessMinutes ? (o.validatedMinutes ?? o.excessMinutes) / o.excessMinutes : 0;
     const buckets: [string, number][] = [['HS_25', o.tier1Minutes], ['HS_50', o.tier2Minutes], ['HS_JOUR', o.dayMinutes], ['HS_NUIT', o.nightMinutes], ['HS_REPOS', o.restDayMinutes], ['HS_FERIE', o.holidayMinutes]];
     for (const [code, mins] of buckets) {
-      const hours = round2((mins * ratio) / 60);
+      const hours = round2((code === 'HS_FERIE' ? mins : mins * ratio) / 60); // holiday hours are not overtime: not scaled by the validated excess
       if (hours > 0) vars.push({ periodId, employeeId: o.employeeId, rubricCode: code, quantity: hours, source: 'OVERTIME', sourceRef: o.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `OT:${o.id}:${code}`, createdBy: by });
     }
   }

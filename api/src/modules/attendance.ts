@@ -362,7 +362,7 @@ export function weeklyOvertimeSplit(actualMinutes: number, thresholdMinutes = 48
 
 /**
  * Overtime per employee and week (Saturday–Friday): worked time (presumed presence + recorded exceptions + replacements)
- * beyond overtime.weeklyThresholdHours (48 h). One record per employee-week (dedup W|employee|saturday); validated records are never overwritten.
+ * beyond overtime.weeklyThresholdHours (48 h). Hours worked on a public holiday (shift date) are kept apart in holidayMinutes and do not count toward the threshold. One record per employee-week (dedup W|employee|saturday); validated records are never overwritten.
  */
 export async function calculateOvertime(db: TenantDb, from: string, to: string, onDone?: (n: number) => Promise<void>) {
   const threshold = (await getSetting(db, 'overtime.weeklyThresholdHours', 48)) * 60;
@@ -373,11 +373,13 @@ export async function calculateOvertime(db: TenantDb, from: string, to: string, 
   const now = new Date();
   const assigns = await db.scheduleAssignment.findMany({ where: { date: { gte: wFrom, lte: wTo }, status: { not: 'CANCELLED' } }, include: { events: true } });
   const presences = await db.attendanceEvent.findMany({ where: { type: 'REPLACEMENT_PRESENCE', date: { gte: wFrom, lte: wTo }, actualTime: { not: null }, endTime: { not: null }, status: { notIn: ['SUPERSEDED', 'REJECTED'] } } });
-  const weeks = new Map<string, { employeeId: string; monday: Date; planned: number; actual: number; replacement: boolean; assignmentId?: string }>();
+  const hol = new Set((await db.publicHoliday.findMany({ where: { date: { gte: wFrom, lte: wTo } } })).map((h) => ymd(h.date)));
+  const weeks = new Map<string, { employeeId: string; monday: Date; planned: number; actual: number; holiday: number; replacement: boolean; assignmentId?: string }>();
+  const add = (g: { actual: number; holiday: number }, date: Date, minutes: number) => { if (hol.has(ymd(date))) g.holiday += minutes; else g.actual += minutes; };
   const get = (employeeId: string, date: Date) => {
     const monday = weekStartOf(ymd(date));
     const k = `${employeeId}|${ymd(monday)}`;
-    if (!weeks.has(k)) weeks.set(k, { employeeId, monday, planned: 0, actual: 0, replacement: false });
+    if (!weeks.has(k)) weeks.set(k, { employeeId, monday, planned: 0, actual: 0, holiday: 0, replacement: false });
     return weeks.get(k)!;
   };
   for (const a of assigns) {
@@ -385,11 +387,11 @@ export async function calculateOvertime(db: TenantDb, from: string, to: string, 
     g.planned += minutesBetween(a.startAt, a.endAt);
     g.assignmentId = g.assignmentId ?? a.id;
     const c = compare(a, a.events, false, 5, presume, now);
-    if (c.arrival && c.departure && c.departure > c.arrival && !c.absent) g.actual += minutesBetween(c.arrival, c.departure);
+    if (c.arrival && c.departure && c.departure > c.arrival && !c.absent) add(g, a.date, minutesBetween(c.arrival, c.departure));
   }
   for (const e of presences) {
     const g = get(e.employeeId, e.date);
-    g.actual += minutesBetween(e.actualTime!, e.endTime!);
+    add(g, e.date, minutesBetween(e.actualTime!, e.endTime!));
     g.replacement = true;
   }
   // records not yet submitted (legacy per-day, or weeks computed with another week start) are recomputed from scratch
@@ -400,8 +402,8 @@ export async function calculateOvertime(db: TenantDb, from: string, to: string, 
     const existing = await db.overtime.findUnique({ where: { dedupKey } });
     if (existing && existing.status !== 'CALCULATED') continue; // never overwrite submitted / validated hours
     const { excess, tier1, tier2 } = weeklyOvertimeSplit(g.actual, threshold, tier1Max);
-    if (excess < minimum) { if (existing) await db.overtime.delete({ where: { dedupKey } }); continue; }
-    const data = { employeeId: g.employeeId, date: g.monday, assignmentId: g.assignmentId ?? null, plannedMinutes: g.planned, actualMinutes: g.actual, excessMinutes: excess, tier1Minutes: tier1, tier2Minutes: tier2, dayMinutes: 0, nightMinutes: 0, restDayMinutes: 0, holidayMinutes: 0, fromReplacement: g.replacement };
+    if (excess < minimum && !g.holiday) { if (existing) await db.overtime.delete({ where: { dedupKey } }); continue; }
+    const data = { employeeId: g.employeeId, date: g.monday, assignmentId: g.assignmentId ?? null, plannedMinutes: g.planned, actualMinutes: g.actual + g.holiday, excessMinutes: excess, tier1Minutes: tier1, tier2Minutes: tier2, dayMinutes: 0, nightMinutes: 0, restDayMinutes: 0, holidayMinutes: g.holiday, fromReplacement: g.replacement };
     if (existing) await db.overtime.update({ where: { dedupKey }, data });
     else await db.overtime.create({ data: { ...data, dedupKey } });
     n++;

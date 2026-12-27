@@ -187,3 +187,43 @@ it('the seniority date drives the seniority, the first hire date is kept', async
   expect(dep.seniorityYears).toBeCloseTo(2, 1);
   expect((await tt.db.employee.findUniqueOrThrow({ where: { id: e.id } })).hireDate.toISOString().slice(0, 10)).toBe('2020-01-01');
 });
+
+describe('Client feedback 4', () => {
+  it('hours worked on a public holiday are kept apart and do not count as overtime', async () => {
+    const e = await o.employee();
+    await tt.db.publicHoliday.create({ data: { date: new Date('2026-09-07'), name: 'Férié test' } });
+    for (let i = 0; i < 7; i++) {
+      const day = new Date(Date.UTC(2026, 8, 5 + i)); // Saturday 5 → Friday 11 September, 8 h a day
+      await tt.db.scheduleAssignment.create({ data: { employeeId: e.id, postId: o.post.id, date: day, startAt: new Date(day.getTime() + 6 * 3600e3), endAt: new Date(day.getTime() + 14 * 3600e3) } });
+    }
+    await calculateOvertime(tt.db, '2026-09-05', '2026-09-11');
+    const ot = await tt.db.overtime.findFirstOrThrow({ where: { employeeId: e.id } });
+    expect(ot).toMatchObject({ actualMinutes: 56 * 60, excessMinutes: 0, tier1Minutes: 0, holidayMinutes: 8 * 60 });
+  });
+
+  it('a validated session can still be corrected by a training manager, with its effects', async () => {
+    const e = await o.employee();
+    const cand = await tt.db.candidate.create({ data: { lastName: 'Candidat', firstName: 'Deux' } });
+    const app = await new RecruitmentService(audit, o.svc).apply(tt.ctx, { candidateId: cand.id });
+    const s = await tt.db.trainingSession.create({ data: { title: 'Secourisme', kind: 'PS', startDate: new Date('2026-10-01'), endDate: new Date('2026-10-02') } });
+    await training.enrol(tt.ctx, s.id, { employeeIds: [e.id] });
+    await training.complete(tt.ctx, s.id); // validated while the attendance was not filled in
+    const seat = await tt.db.trainingAttendance.findFirstOrThrow({ where: { sessionId: s.id, employeeId: e.id } });
+    const trainerOnly = { ...tt.ctx, user: { ...tt.ctx.user, perms: new Set(['training.update']) } } as typeof tt.ctx;
+    await expect(training.mark(trainerOnly, s.id, { attendanceId: seat.id, attended: true, result: 'Admis' })).rejects.toMatchObject(code('INVALID_STATE'));
+    const certs = () => tt.db.certification.count({ where: { employeeId: e.id } });
+    expect(await certs()).toBe(0);
+    await training.mark(tt.ctx, s.id, { attendanceId: seat.id, attended: true, result: 'Admis' });
+    await training.mark(tt.ctx, s.id, { attendanceId: seat.id, attended: true, result: 'Admis' });
+    expect(await certs()).toBe(1);
+    await training.mark(tt.ctx, s.id, { attendanceId: seat.id, attended: true, result: 'Non admis' });
+    expect(await certs()).toBe(0);
+    // a forgotten candidate is added after validation
+    await training.enrol(tt.ctx, s.id, { candidateIds: [cand.id] });
+    const cseat = await tt.db.trainingAttendance.findFirstOrThrow({ where: { sessionId: s.id, candidateId: cand.id } });
+    await training.mark(tt.ctx, s.id, { attendanceId: cseat.id, attended: true, result: 'Admis' });
+    expect((await tt.db.application.findUniqueOrThrow({ where: { id: app.id } })).trainings).toMatchObject({ PS: '2026-10-02' });
+    await training.mark(tt.ctx, s.id, { attendanceId: cseat.id, attended: false, result: 'Absent' });
+    expect((await tt.db.application.findUniqueOrThrow({ where: { id: app.id } })).trainings).toMatchObject({ PS: null });
+  });
+});

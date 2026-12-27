@@ -941,6 +941,9 @@ model TrainingSession {
   startDate  DateTime             @db.Date
   endDate    DateTime             @db.Date
   location   String?
+  nature     String? // editable list TRAINING_NATURE
+  mode       String? // INTERNAL, EXTERNAL
+  durationHours Decimal?          @db.Decimal(6, 1)
   capacity   Int                  @default(20)
   cost       Decimal?             @db.Decimal(14, 2)
   status     String               @default("PLANNED") // PLANNED, ONGOING, COMPLETED, CANCELLED
