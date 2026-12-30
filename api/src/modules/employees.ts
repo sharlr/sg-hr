@@ -251,7 +251,7 @@ export class EmployeesService {
     ]);
     if (!salary) {
       contracts.forEach((c) => { (c as Record<string, unknown>).baseSalary = undefined; c.amendments.forEach((a) => ((a as Record<string, unknown>).newSalary = undefined)); });
-      departures.forEach((x) => { const r = x as Record<string, unknown>; r.indemnityAmount = r.leaveCompensation = r.finalSettlement = r.calculationDetail = undefined; });
+      departures.forEach((x) => { const r = x as Record<string, unknown>; r.indemnityAmount = r.leaveCompensation = r.finalSettlement = r.calculationDetail = r.noticeAmount = r.noticeRetainedAmount = r.retirementAmount = r.otherAmount = undefined; });
       history.forEach((h) => { if (h.kind === 'SALARY_CHANGE') { h.oldValues = null; h.newValues = null; } });
     }
     if (!can(ctx.user, 'employees.sensitive')) history.forEach((h) => { if (h.kind === 'UPDATE') { h.oldValues = null; h.newValues = null; } });

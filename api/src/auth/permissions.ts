@@ -41,7 +41,7 @@ export const SYSTEM_ROLES: { code: string; name: string; description: string; pe
   },
   {
     code: 'PLANNER', name: 'Planificateur', description: 'Clients, sites, posts, staffing needs and schedules',
-    permissions: ['dashboard.view', all('planning'), all('clients'), 'employees.view', ...ro('org', 'attendance', 'leave', 'reports'), 'patrols.view', 'patrols.create', 'patrols.update'],
+    permissions: ['dashboard.view', all('planning'), all('clients'), 'employees.view', ...ro('org', 'attendance', 'leave', 'reports'), 'leave.update', 'leave.validate', 'patrols.view', 'patrols.create', 'patrols.update'],
   },
   {
     code: 'CONTROLLER', name: 'Contrôleur terrain', description: 'Records physical attendance facts only',

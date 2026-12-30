@@ -4,7 +4,7 @@ import { Prisma } from '../../generated/tenant';
 import { can, Ctx, CurrentUser } from '../common/context';
 import { DomainError, forbidden, notFound } from '../common/errors';
 import { AuditService, diff } from '../common/audit.service';
-import { parse } from '../common/validation';
+import { parse, zDate } from '../common/validation';
 import { d, ymd } from '../common/dates';
 import { RESOURCE_MAP } from './registry';
 import { FieldDef, ResourceDef } from './types';
@@ -39,7 +39,7 @@ export function serialize(v: unknown, dateOnly?: Set<string>, key?: string): unk
 
 /** Known @db.Date column names across the tenant schema (serialised as YYYY-MM-DD). */
 export const DATE_ONLY = new Set([
-  'birthDate', 'idDocExpiry', 'hireDate', 'seniorityDate', 'exitDate', 'effectiveDate', 'startDate', 'endDate', 'probationEndDate', 'newEndDate', 'date',
+  'birthDate', 'idDocExpiry', 'hireDate', 'seniorityDate', 'exitDate', 'effectiveDate', 'startDate', 'endDate', 'probationEndDate', 'probationRenewedUntil', 'newEndDate', 'date',
   'noticeDate', 'openedAt', 'dueDate', 'validFrom', 'validTo', 'effectiveFrom', 'effectiveTo', 'issuedAt', 'expiresAt', 'assessedAt',
   'weaponPermitExpiry', 'residencePermitExpiry', 'workPermitExpiry', 'drivingLicenseExpiry', 'testDate',
 ]);
@@ -157,7 +157,7 @@ export class ResourceService {
       case 'decimal': case 'money': z0 = z.coerce.number(); if (f.min !== undefined) z0 = (z0 as z.ZodNumber).min(f.min); break;
       case 'percent': z0 = z.coerce.number().min(0).max(1); break;
       case 'boolean': z0 = z.boolean(); break;
-      case 'date': z0 = z.string().regex(/^\d{4}-\d{2}-\d{2}$/); break;
+      case 'date': z0 = zDate; break;
       case 'datetime': z0 = z.string().refine((v) => !isNaN(Date.parse(v)), 'Invalid datetime'); break;
       case 'time': z0 = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/); break;
       case 'color': z0 = z.string().regex(/^#[0-9a-fA-F]{6}$/); break;

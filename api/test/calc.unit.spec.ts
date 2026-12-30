@@ -199,4 +199,12 @@ describe('client feedback rules', () => {
     expect(run([]).lines.find((l) => l.rubricCode === 'PRIME_ANC')?.amount).toBe(4000);
     expect(run([{ rubricCode: 'PRIME_ANC', amount: 1234 }]).lines.filter((l) => l.rubricCode === 'PRIME_ANC').map((l) => l.amount)).toEqual([1234]);
   });
+  it('end-of-contract indemnities are exempt from income tax up to the ceiling; only the excess is taxable', () => {
+    const rs = new Map(rubrics);
+    rs.set('IND_LIC', rub('IND_LIC', 'EARNING', { taxable: false, socialSubject: false }));
+    const run = (amount: number) => computePayslip({ employeeId: 'e', contractId: 'c', monthlySalary: 100000, coveredDays: 30, periodDays: 30, fixed: [], variables: [{ id: 'v', rubricCode: 'IND_LIC', quantity: null, amount, source: 'DEPARTURE' }],
+      bases: new Map([['IND_FIN', ['IND_LIC']]]), rubrics: rs, params: params({ EXIT_TAX_EXEMPTION: 1500000 }), brackets });
+    expect(run(1400000).taxableBase).toBe(run(0).taxableBase);
+    expect(run(1600000).taxableBase).toBe(run(0).taxableBase + 100000);
+  });
 });

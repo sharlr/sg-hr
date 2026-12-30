@@ -29,7 +29,7 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     'payroll.approvalSteps': ['PAYROLL_REVIEW', 'HR_REVIEW', 'FINAL_APPROVAL'],
     'payroll.segregationOfDuties': false,
     'payroll.itsMethod': 'PROGRESSIVE', // or 'SLAB_AMOUNT' (fixed amount per slab)
-    'departure.indemnityReasons': ['DISMISSAL', 'RETIREMENT', 'MUTUAL'],
+    'departure.indemnityReasons': ['DISMISSAL'],
     'onboarding.defaultTasks': ['Remise du badge et de la tenue', "Visite médicale d'embauche", 'Formation sécurité site', 'Ouverture du dossier CNSS', 'Signature du contrat'],
     'security.sessionTtl': '8h',
     'security.passwordPolicy': { minLength: 10, upper: true, lower: true, digit: true },
@@ -47,21 +47,21 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
 
   await db.absenceType.createMany({ data: [
     { code: 'ABS_INJ', name: 'Absence injustifiée', justified: false, paid: false, payrollRubricCode: 'ABS_NP' },
-    { code: 'ABS_JNP', name: 'Absence justifiée non payée', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
-    { code: 'ABS_JP', name: 'Absence justifiée payée', justified: true, paid: true },
-    { code: 'MALADIE', name: 'Maladie (certificat)', justified: true, paid: true },
-    { code: 'AT', name: 'Accident du travail', justified: true, paid: true },
+    { code: 'ABS_JNP', name: 'Absence autorisée non payée', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
+    { code: 'ABS_JP', name: 'Absence autorisée payée', justified: true, paid: true },
+    { code: 'MALADIE', name: 'Maladie (certificat)', justified: true, paid: true, active: false }, // replaced by MALADIE_IND (50 %) / MALADIE_0 (migration 0007)
+    { code: 'AT', name: 'Accident du travail', justified: true, paid: false, payrollRubricCode: 'ABS_NP', indemnityRubricCode: 'IND_AT' },
     { code: 'CONGE', name: 'Congé payé', justified: true, paid: true },
     { code: 'CONGE_SS', name: 'Congé sans solde', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
     { code: 'EVAC_NP', name: 'Évacuation / départ anticipé non payé', justified: false, paid: false, payrollRubricCode: 'ABS_NP' },
-    { code: 'MISE_A_PIED', name: 'Mise à pied disciplinaire', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
-    { code: 'MALADIE_IND', name: 'Maladie indemnisée (retenue + indemnité)', justified: true, paid: false, payrollRubricCode: 'ABS_NP', indemnityRubricCode: 'IND_MALADIE' },
+    { code: 'MISE_A_PIED', name: 'Mise à pied', justified: true, paid: false, payrollRubricCode: 'ABS_NP' },
+    { code: 'MALADIE_IND', name: 'Absence maladie 50 %', justified: true, paid: false, payrollRubricCode: 'ABS_NP', indemnityRubricCode: 'IND_MALADIE' },
   ], skipDuplicates: true });
 
   await db.leaveType.createMany({ data: [
     { code: 'CA', name: 'Congé annuel', annualDays: 0, accrualPerMonth: 2.5, carryForwardMax: 10, paid: true },
     { code: 'EXC', name: 'Congé exceptionnel (événement familial)', annualDays: 5, paid: true, exceptional: true },
-    { code: 'MAT', name: 'Congé maternité', annualDays: 98, paid: true, exceptional: true },
+    { code: 'MAT', name: 'Congé maternité', annualDays: 182, paid: true, exceptional: true },
     { code: 'CSS', name: 'Congé sans solde', annualDays: 0, paid: false },
   ] });
 
@@ -87,9 +87,9 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     R('CNSS_SAL', 'Cotisation CNSS salariale', 'EMPLOYEE_CONTRIBUTION', { calcMethod: 'SYSTEM', source: 'SYSTEM', displayOrder: 80, accountingCode: '431', requiresApproval: false }),
     R('CNSS_PAT', 'Cotisation CNSS patronale', 'EMPLOYER_CONTRIBUTION', { calcMethod: 'SYSTEM', source: 'SYSTEM', displayOrder: 81, accountingCode: '6645', requiresApproval: false }),
     R('ITS', 'Impôt sur les traitements et salaires (ITS)', 'TAX', { calcMethod: 'SYSTEM', source: 'SYSTEM', displayOrder: 90, accountingCode: '447', requiresApproval: false }),
-    R('AVANCE', 'Avance sur salaire', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 95, accountingCode: '425' }),
+    R('AVANCE', 'Avance exceptionnelle', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 95, accountingCode: '425' }),
     R('PRET', 'Remboursement de prêt (échéance)', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 96, accountingCode: '425' }),
-    R('RET_DIV', 'Retenue diverse', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 97, accountingCode: '425' }),
+    R('RET_DIV', 'Autres retenues (SIAF, Arulos…)', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 97, accountingCode: '425' }),
     R('SAISIE', 'Saisie sur salaire', 'DEDUCTION', { taxable: false, socialSubject: false, displayOrder: 98, accountingCode: '427' }),
   ], skipDuplicates: true });
   await db.payrollBase.createMany({ data: [
@@ -111,7 +111,7 @@ export async function seedBaseline(db: TenantDb, opts: { adminEmail: string; adm
     P('OT_DAY_RATE', 'Majoration HS jour', 1.25),
     P('OT_NIGHT_RATE', 'Majoration HS nuit', 1.5),
     P('OT_REST_RATE', 'Majoration HS repos hebdomadaire', 1.5),
-    P('OT_HOLIDAY_RATE', 'Majoration heures jour férié', 2.0),
+    P('OT_HOLIDAY_RATE', 'Majoration heures jour férié', 1.0, 'Règle client : travail des jours fériés payé double (salaire + 100 %)'),
     P('OT_T1_RATE', 'Majoration HS hebdomadaires : premières heures au-delà du seuil', 1.25, 'Règle client : au-delà de 48 h/semaine, les 8 premières heures à +25 %'),
     P('OT_T2_RATE', 'Majoration HS hebdomadaires : heures suivantes', 1.5, 'Règle client : au-delà des 8 premières heures supplémentaires, +50 %'),
     P('INDEMNITY_DAYS_PER_YEAR', 'Indemnité de licenciement (jours/an)', 10),

@@ -50,6 +50,12 @@ export interface CalcResult {
   employeeContrib: number; employerContrib: number; incomeTax: number; otherDeductions: number; net: number; lines: Line[];
 }
 
+/** Average monthly gross of the employee's last 12 payslips of periods ending before the given date (null without history). */
+export async function averageGross(db: TenantDb | Prisma.TransactionClient, employeeId: string, before: Date, months = 12) {
+  const slips = await db.payslip.findMany({ where: { employeeId, period: { endDate: { lt: before } } }, orderBy: { period: { endDate: 'desc' } }, take: months, select: { gross: true } });
+  return slips.length ? round2(slips.reduce((s, p) => s + num(p.gross), 0) / slips.length) : null;
+}
+
 /** Seniority bonus rate at a date: STEP_RATE per full STEP_YEARS since the seniority date, capped (default 4% / 2 years, max 52%). */
 export function seniorityRate(from: Date, at: Date, params: { get: (c: string, fb?: number) => number }) {
   let years = at.getUTCFullYear() - from.getUTCFullYear();
@@ -137,8 +143,12 @@ export function computePayslip(input: {
   if (cnssE) lines.push({ rubricCode: 'CNSS_SAL', label: cnssE.label, kind: 'EMPLOYEE_CONTRIBUTION', base: socialBase, rate: empRate, amount: -employeeContrib, order: cnssE.displayOrder, source: 'SYSTEM' });
   if (cnssP) lines.push({ rubricCode: 'CNSS_PAT', label: cnssP.label, kind: 'EMPLOYER_CONTRIBUTION', base: socialBase, rate: patRate, amount: 0, employerAmount: employerContrib, order: cnssP.displayOrder, source: 'SYSTEM' });
   const taxableRaw = earnings.filter((l) => isRub(l)?.taxable).reduce((s, l) => s + l.amount, 0) + benefits.filter((l) => isRub(l)?.taxable).reduce((s, l) => s + l.amount, 0);
+  // end-of-contract indemnities (base IND_FIN) are exempt from ITS up to a ceiling: only the excess is taxable
+  const exitCodes = input.bases?.get('IND_FIN') ?? [];
+  const exitTotal = lines.filter((l) => exitCodes.includes(l.rubricCode)).reduce((s, l) => s + l.amount, 0);
+  const taxableAll = taxableRaw + Math.max(0, exitTotal - params.get('EXIT_TAX_EXEMPTION', 1500000));
   const abatement = params.get('ITS_ABATEMENT_RATE', 0);
-  const taxableBase = round2(Math.max(0, (taxableRaw - employeeContrib) * (1 - abatement)));
+  const taxableBase = round2(Math.max(0, (taxableAll - employeeContrib) * (1 - abatement)));
   const incomeTax = incomeTaxFor(taxableBase, input.brackets, input.itsMethod);
   const itsR = rubrics.get('ITS');
   if (itsR) lines.push({ rubricCode: 'ITS', label: itsR.label, kind: 'TAX', base: taxableBase, amount: -incomeTax, order: itsR.displayOrder, source: 'SYSTEM' });

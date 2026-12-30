@@ -3,9 +3,10 @@ import { AuditService } from '../src/common/audit.service';
 import { AttendanceService, calculateOvertime } from '../src/modules/attendance';
 import { PlanningService } from '../src/modules/planning';
 import { RecruitmentService } from '../src/modules/recruitment';
-import { QualificationService } from '../src/modules/qualification';
-import { ContractsService } from '../src/modules/contracts';
-import { TrainingService } from '../src/modules/leave-training';
+import { QualificationService, transmitToPayroll } from '../src/modules/qualification';
+import { calculatePeriod } from '../src/modules/payroll-engine';
+import { ContractsService, probationDue, severanceIndemnity } from '../src/modules/contracts';
+import { LeaveService, TrainingService } from '../src/modules/leave-training';
 
 jest.setTimeout(180000);
 let tt: TestTenant;
@@ -225,5 +226,94 @@ describe('Client feedback 4', () => {
     expect((await tt.db.application.findUniqueOrThrow({ where: { id: app.id } })).trainings).toMatchObject({ PS: '2026-10-02' });
     await training.mark(tt.ctx, s.id, { attendanceId: cseat.id, attended: false, result: 'Absent' });
     expect((await tt.db.application.findUniqueOrThrow({ where: { id: app.id } })).trainings).toMatchObject({ PS: null });
+  });
+});
+
+describe('Client payroll rules', () => {
+  const period = (code: string) => { const [y, m] = code.split('-').map(Number); return tt.db.payrollPeriod.create({ data: { code, startDate: new Date(Date.UTC(y, m - 1, 1)), endDate: new Date(Date.UTC(y, m, 0)) } }); };
+  const gross = async (periodId: string, employeeId: string) => Number((await tt.db.payslip.findUniqueOrThrow({ where: { periodId_employeeId: { periodId, employeeId } } })).gross);
+
+  it('maternity: each month gets only its own days, 14 weeks at 50 % then 0 %, never a negative base', async () => {
+    const e = await o.employee({ salary: 200000, hire: '2026-06-01' });
+    const t = await tt.db.absenceType.findUniqueOrThrow({ where: { code: 'MATERNITE' } });
+    const ab = await tt.db.absence.create({ data: { employeeId: e.id, date: new Date('2027-01-01'), endDate: new Date('2027-06-30'), hours: 26 * 6 * 8, source: 'HR_MANUAL', absenceTypeId: t.id, status: 'APPROVED', justified: true, paid: false, dedupKey: `MAT|${e.id}` } });
+    const expected: Record<string, number> = { '2027-01': 100000, '2027-02': 100000, '2027-03': 100000, '2027-04': 26668.27, '2027-05': 0, '2027-06': 0 };
+    for (const [code, g] of Object.entries(expected)) {
+      const p = await period(code);
+      await transmitToPayroll(tt.db, p.id, 'test');
+      expect((await transmitToPayroll(tt.db, p.id, 'test')).created).toBe(0); // no duplicate on a second run
+      await calculatePeriod(tt.db, p.id, 'test');
+      expect(await gross(p.id, e.id)).toBeCloseTo(g, 1);
+    }
+    expect(await tt.db.payrollVariable.count({ where: { sourceRef: ab.id, idempotencyKey: `ABS:${ab.id}:2027-02` } })).toBe(1);
+  });
+
+  it('dismissal indemnity: 20 / 30 / 40 % of the average gross per year, capped at 12 months', () => {
+    expect(severanceIndemnity(200000, 12)).toBe(660000);
+    expect(severanceIndemnity(200000, 3)).toBe(120000);
+    expect(severanceIndemnity(200000, 40)).toBe(2400000);
+  });
+
+  it('a validated departure brings its indemnities to the exit payslip; lateness is deducted', async () => {
+    const e = await o.employee({ salary: 200000, hire: '2014-12-31' });
+    await tt.db.employeeFixedElement.create({ data: { employeeId: e.id, rubricCode: 'PRIME_SITE', amount: 30000, startDate: new Date('2025-01-01') } });
+    const contracts = new ContractsService(audit);
+    const dep = (await contracts.calculateDeparture(tt.ctx, { employeeId: e.id, reason: 'DISMISSAL', exitDate: '2026-11-30', noticeDays: 10, retirementAmount: 0, otherAmount: 5000 })) as any;
+    expect(Number(dep.indemnityAmount)).toBeCloseTo(200000 * (0.2 * 5 + 0.3 * 5 + 0.4 * (Number(dep.seniorityYears) - 10)), 0);
+    expect(Number(dep.noticeAmount)).toBe(76666.67); // (200 000 + 30 000 fixed bonus) / 30 × 10 days
+    // a late arrival of 1 h 30 on a shift of the same month
+    const s = await shift(e.id, '2026-11-10');
+    await attendance.record(tt.ctx, { employeeId: e.id, assignmentId: s.id, date: '2026-11-10', type: 'LATE_ARRIVAL', time: '07:30' });
+    await contracts.validateDeparture(tt.ctx, dep.id);
+    const p = await period('2026-11');
+    await transmitToPayroll(tt.db, p.id, 'test');
+    const vars = await tt.db.payrollVariable.findMany({ where: { periodId: p.id, employeeId: e.id } });
+    expect(Object.fromEntries(vars.map((x) => [x.rubricCode, Number(x.amount ?? x.quantity)]))).toMatchObject({ IND_LIC: Number(dep.indemnityAmount), IND_PREAVIS: 76666.67, IND_AUTRE: 5000, RETARD: 1.5 });
+  });
+});
+
+describe('Contracts and leave (last client mail)', () => {
+  it('probation: renewed once, confirmed, and followed by the alerts', async () => {
+    const e = await o.employee({ withContract: false });
+    const cdi = await tt.db.contractType.findUniqueOrThrow({ where: { code: 'CDI' } });
+    const soon = new Date(Date.now() + 5 * 864e5);
+    const c = await tt.db.contract.create({ data: { reference: `CTR-PE-${e.id.slice(0, 6)}`, employeeId: e.id, contractTypeId: cdi.id, startDate: new Date('2026-09-01'), probationEndDate: new Date(Date.UTC(soon.getUTCFullYear(), soon.getUTCMonth(), soon.getUTCDate())), baseSalary: 100000, status: 'ACTIVE' } });
+    const svc = new ContractsService(audit);
+    const due = async () => (await probationDue(tt.db, 15)).some((x) => x.id === c.id);
+    expect(await due()).toBe(true);
+    const until = new Date(Date.now() + 90 * 864e5).toISOString().slice(0, 10);
+    await svc.probation(tt.ctx, c.id, { action: 'RENEW', until });
+    expect(await due()).toBe(false); // renewed until in 90 days: no alert yet
+    await expect(svc.probation(tt.ctx, c.id, { action: 'RENEW', until })).rejects.toMatchObject(code('ALREADY_RENEWED'));
+    await svc.probation(tt.ctx, c.id, { action: 'CONFIRM' });
+    expect((await tt.db.contract.findUniqueOrThrow({ where: { id: c.id } })).probationStatus).toBe('CONFIRMED');
+    await expect(svc.probation(tt.ctx, c.id, { action: 'CONFIRM' })).rejects.toMatchObject(code('INVALID_STATE'));
+  });
+
+  it('leave: days and balance shown, dates changed before and after approval, the balance follows', async () => {
+    const leave = new LeaveService(audit);
+    const e = await o.employee();
+    const ca = await tt.db.leaveType.findUniqueOrThrow({ where: { code: 'CA' } });
+    await tt.db.leaveBalance.create({ data: { employeeId: e.id, leaveTypeId: ca.id, year: 2027, entitled: 20 } });
+    await shift(e.id, '2027-03-10');
+    const pv = await leave.preview(tt.ctx, { employeeId: e.id, leaveTypeId: ca.id, startDate: '2027-03-08', endDate: '2027-03-12' });
+    expect(pv).toMatchObject({ available: 20, planned: ['2027-03-10'] });
+    const r = (await leave.request(tt.ctx, { employeeId: e.id, leaveTypeId: ca.id, startDate: '2027-03-08', endDate: '2027-03-12' })) as any;
+    // the planner shortens it before validating
+    await leave.update(tt.ctx, r.id, { startDate: '2027-03-08', endDate: '2027-03-09' });
+    const short = await tt.db.leaveRequest.findUniqueOrThrow({ where: { id: r.id } });
+    expect(Number(short.days)).toBe((await leave.preview(tt.ctx, { employeeId: e.id, startDate: '2027-03-08', endDate: '2027-03-09' })).days);
+    expect((await leave.decide(tt.ctx, r.id, { approve: true })).planningConflicts).toEqual([]);
+    const taken = async () => Number((await tt.db.leaveBalance.findFirstOrThrow({ where: { employeeId: e.id, year: 2027 } })).taken);
+    expect(await taken()).toBe(Number(short.days));
+    // approved leave moved to other dates: one absence, on the new dates, balance recomputed
+    const res = await leave.update(tt.ctx, r.id, { startDate: '2027-03-09', endDate: '2027-03-11' });
+    expect(res.planningConflicts).toEqual(['2027-03-10']);
+    const moved = await tt.db.leaveRequest.findUniqueOrThrow({ where: { id: r.id } });
+    expect(await taken()).toBe(Number(moved.days));
+    const abs = await tt.db.absence.findMany({ where: { employeeId: e.id, source: 'LEAVE', status: 'APPROVED' } });
+    expect(abs.map((a) => [a.date.toISOString().slice(0, 10), a.endDate.toISOString().slice(0, 10)])).toEqual([['2027-03-09', '2027-03-11']]);
+    await leave.cancel(tt.ctx, r.id);
+    expect(await taken()).toBe(0);
   });
 });

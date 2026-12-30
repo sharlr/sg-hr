@@ -57,6 +57,85 @@ export class LeaveService {
     return db.leaveBalance.upsert({ where: { employeeId_leaveTypeId_year: { employeeId, leaveTypeId, year } }, update: {}, create: { employeeId, leaveTypeId, year } });
   }
 
+  /** Days of a period (working days, holidays excluded) checked against the remaining balance of counted leave types. */
+  private async checkedDays(db: TenantDb | Prisma.TransactionClient, employeeId: string, type: { id: string; annualDays: Prisma.Decimal; accrualPerMonth: Prisma.Decimal }, s: Date, e: Date) {
+    if (e < s) throw new DomainError('CONSTRAINT_VIOLATION', 'End date before start date', 400);
+    if (s.getUTCFullYear() !== e.getUTCFullYear()) throw new DomainError('VALIDATION_FAILED', 'A leave request cannot span two calendar years; split it', 400);
+    const days = await countLeaveDays(db as TenantDb, s, e);
+    if (days <= 0) throw new DomainError('VALIDATION_FAILED', 'No working day in the requested period', 400);
+    if (num(type.annualDays) > 0 || num(type.accrualPerMonth) > 0) {
+      const available = (await leaveYears(db, employeeId, type.id, s.getUTCFullYear())).available;
+      if (days > available) throw new DomainError('INSUFFICIENT_BALANCE', `Insufficient balance (${available} days available, ${days} requested)`, 409, { available, days });
+    }
+    return days;
+  }
+
+  /** Approved leave: days taken from the balance, one absence (source LEAVE). Returns the dates the employee was planned. */
+  private async applyApproval(tx: Prisma.TransactionClient, r: { id: string; employeeId: string; leaveTypeId: string; startDate: Date; endDate: Date; days: Prisma.Decimal | number; leaveType: { code: string; paid: boolean; name: string; annualDays: Prisma.Decimal; accrualPerMonth: Prisma.Decimal } }, by: string) {
+    if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
+      const allocation = await consumeLeave(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear(), num(r.days));
+      await tx.leaveRequest.update({ where: { id: r.id }, data: { allocation } });
+    }
+    // annual leave is paid at the 12-month average gross (CONGE); maternity follows its 50 % / 0 % rule; other paid leave keeps the salary
+    const absCode = r.leaveType.code === 'MAT' ? 'MATERNITE' : !r.leaveType.paid ? 'CONGE_SS' : r.leaveType.code === 'CA' ? 'CONGE' : 'ABS_JP';
+    const absType = await tx.absenceType.findUnique({ where: { code: absCode } });
+    const overlap = await tx.absence.findFirst({ where: { employeeId: r.employeeId, status: { not: 'REJECTED' }, date: { lte: r.endDate }, endDate: { gte: r.startDate } } });
+    if (overlap) throw new DomainError('DUPLICATE_ABSENCE', `An absence already exists on ${ymd(overlap.date)} — resolve it before approving`, 409);
+    await tx.absence.create({ data: { employeeId: r.employeeId, date: r.startDate, endDate: r.endDate, hours: num(r.days) * 8, source: 'LEAVE', absenceTypeId: absType?.id, status: 'APPROVED', justified: true, paid: absType?.paid ?? r.leaveType.paid, leaveRequestId: r.id, dedupKey: `LEAVE|${r.id}`, notes: r.leaveType.name, createdBy: by } });
+    const shifts = await tx.scheduleAssignment.findMany({ where: { employeeId: r.employeeId, status: { not: 'CANCELLED' }, date: { gte: r.startDate, lte: r.endDate } }, orderBy: { date: 'asc' } });
+    return shifts.map((x) => ymd(x.date));
+  }
+
+  /** Undo an approved leave: absence withdrawn, days given back to the balance (impossible once sent to payroll). */
+  private async undoApproval(tx: Prisma.TransactionClient, r: { id: string; employeeId: string; leaveTypeId: string; startDate: Date; days: Prisma.Decimal; allocation: Prisma.JsonValue; leaveType: { annualDays: Prisma.Decimal; accrualPerMonth: Prisma.Decimal } }, note: string) {
+    const ab = await tx.absence.findUnique({ where: { dedupKey: `LEAVE|${r.id}` } });
+    if (ab?.transmittedAt) throw new DomainError('ALREADY_TRANSMITTED', 'Leave already transmitted to payroll; a regularisation is required', 409);
+    if (ab) await tx.absence.update({ where: { id: ab.id }, data: { status: 'REJECTED', dedupKey: `LEAVE|${r.id}#${note}#${Date.now()}`, notes: note === 'cancelled' ? 'Congé annulé' : 'Congé modifié' } });
+    if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
+      const alloc = (r.allocation as Record<string, number> | null) ?? { [r.startDate.getUTCFullYear()]: num(r.days) };
+      for (const [y, days] of Object.entries(alloc)) {
+        const b = await this.balance(tx, r.employeeId, r.leaveTypeId, Number(y));
+        await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: Math.max(0, round2(num(b.taken) - days)) } });
+      }
+    }
+  }
+
+  /** What a request would give: working days, remaining balance and the dates the employee is already planned. */
+  async preview(ctx: Ctx, q: { employeeId?: string; leaveTypeId?: string; startDate?: string; endDate?: string }) {
+    const dto = parse(z.object({ employeeId: z.string().uuid(), leaveTypeId: z.string().uuid().optional(), startDate: zDate, endDate: zDate }), q);
+    if (ctx.user.employeeId !== dto.employeeId && !can(ctx.user, 'leave.view')) throw new DomainError('FORBIDDEN', 'Missing permission: leave.view', 403);
+    const s = d(dto.startDate), e = d(dto.endDate);
+    const type = dto.leaveTypeId ? await ctx.db.leaveType.findUnique({ where: { id: dto.leaveTypeId } }) : await ctx.db.leaveType.findUnique({ where: { code: 'CA' } });
+    const counted = !!type && (num(type.annualDays) > 0 || num(type.accrualPerMonth) > 0);
+    const days = e >= s ? await countLeaveDays(ctx.db, s, e) : 0;
+    const available = counted ? (await leaveYears(ctx.db, dto.employeeId, type!.id, s.getUTCFullYear())).available : null;
+    const planned = e >= s ? (await ctx.db.scheduleAssignment.findMany({ where: { employeeId: dto.employeeId, status: { not: 'CANCELLED' }, date: { gte: s, lte: e } }, orderBy: { date: 'asc' } })).map((x) => ymd(x.date)) : [];
+    return { days, available, planned };
+  }
+
+  /** The planner / HR adjusts the dates before validating, or changes an approved leave (balance and absence follow). */
+  async update(ctx: Ctx, id: string, body: unknown) {
+    const dto = parse(z.object({ startDate: zDate, endDate: zDate, reason: z.string().max(1000).optional(), comment: z.string().max(1000).optional() }), body);
+    const r = await ctx.db.leaveRequest.findFirst({ where: { id, employee: employeeScope(ctx.user) }, include: { leaveType: true, employee: true } });
+    if (!r) throw notFound('Leave request');
+    if (r.status !== 'REQUESTED' && r.status !== 'APPROVED') throw new DomainError('INVALID_STATE', 'Only a pending or approved leave can be changed', 409);
+    if (r.status === 'APPROVED' && r.employeeId === ctx.user.employeeId) throw new DomainError('SELF_APPROVAL', 'You cannot approve your own leave', 403);
+    const s = d(dto.startDate), e = d(dto.endDate);
+    const overlap = await ctx.db.leaveRequest.findFirst({ where: { id: { not: id }, employeeId: r.employeeId, status: { in: ['REQUESTED', 'APPROVED'] }, startDate: { lte: e }, endDate: { gte: s } } });
+    if (overlap) throw new DomainError('LEAVE_OVERLAP', 'Overlapping leave request exists', 409);
+    let conflicts: string[] = [];
+    await ctx.db.$transaction(async (tx) => {
+      if (r.status === 'APPROVED') await this.undoApproval(tx, r, 'changed');
+      const days = await this.checkedDays(tx, r.employeeId, r.leaveType, s, e);
+      const u = await tx.leaveRequest.update({ where: { id }, data: { startDate: s, endDate: e, days, allocation: Prisma.DbNull, ...(dto.reason !== undefined ? { reason: dto.reason } : {}) } });
+      if (r.status === 'APPROVED') conflicts = await this.applyApproval(tx, { ...u, leaveType: r.leaveType }, ctx.user.name);
+    });
+    if (conflicts.length) await notifyRoles(ctx.db, ['PLANNER'], 'Congé modifié sur postes planifiés', `${r.employee.matricule}: ${conflicts.join(', ')} — remplacement à prévoir`, '/planning/schedule', 'warning');
+    await notifyEmployees(ctx.db, [r.employeeId], 'Congé modifié', `${dto.startDate} → ${dto.endDate}`, '/hr/leave');
+    await this.audit.log(ctx, 'UPDATE', 'leaveRequest', id, { startDate: ymd(r.startDate), endDate: ymd(r.endDate), days: num(r.days) }, { ...dto, planningConflicts: conflicts }, dto.comment);
+    return { ok: true, planningConflicts: conflicts };
+  }
+
   async request(ctx: Ctx, body: unknown) {
     const dto = parse(LeaveReq, body);
     const isSelf = ctx.user.employeeId === dto.employeeId;
@@ -67,15 +146,9 @@ export class LeaveService {
     if (!type || !type.active) throw new DomainError('INVALID_REFERENCE', 'Unknown leave type', 400);
     const s = d(dto.startDate), e = d(dto.endDate);
     if (e < s) throw new DomainError('CONSTRAINT_VIOLATION', 'End date before start date', 400);
-    if (s.getUTCFullYear() !== e.getUTCFullYear()) throw new DomainError('VALIDATION_FAILED', 'A leave request cannot span two calendar years; split it', 400);
     const overlap = await ctx.db.leaveRequest.findFirst({ where: { employeeId: dto.employeeId, status: { in: ['REQUESTED', 'APPROVED'] }, startDate: { lte: e }, endDate: { gte: s } } });
     if (overlap) throw new DomainError('LEAVE_OVERLAP', 'Overlapping leave request exists', 409);
-    const days = await countLeaveDays(ctx.db, s, e);
-    if (days <= 0) throw new DomainError('VALIDATION_FAILED', 'No working day in the requested period', 400);
-    if (num(type.annualDays) > 0 || num(type.accrualPerMonth) > 0) {
-      const available = (await leaveYears(ctx.db, dto.employeeId, type.id, s.getUTCFullYear())).available;
-      if (days > available) throw new DomainError('INSUFFICIENT_BALANCE', `Insufficient balance (${available} days available, ${days} requested)`, 409, { available, days });
-    }
+    const days = await this.checkedDays(ctx.db, dto.employeeId, type, s, e);
     const r = await ctx.db.leaveRequest.create({ data: { employeeId: dto.employeeId, leaveTypeId: type.id, startDate: s, endDate: e, days, reason: dto.reason, createdBy: ctx.user.name } });
     await notifyRoles(ctx.db, ['HR_MANAGER', 'HR_OFFICER', 'MANAGER'], 'Demande de congé', `${emp.matricule} ${emp.lastName} — ${type.name} ${dto.startDate} → ${dto.endDate} (${days} j)`, '/hr/leave');
     await this.audit.log(ctx, 'CREATE', 'leaveRequest', r.id, null, { ...dto, days });
@@ -89,20 +162,10 @@ export class LeaveService {
     if (!r) throw notFound('Leave request');
     if (r.status !== 'REQUESTED') throw new DomainError('INVALID_STATE', 'Request already decided', 409);
     if (r.employeeId === ctx.user.employeeId) throw new DomainError('SELF_APPROVAL', 'You cannot approve your own leave', 403);
-    const conflicts: string[] = [];
+    let conflicts: string[] = [];
     await ctx.db.$transaction(async (tx) => {
       await tx.leaveRequest.update({ where: { id }, data: { status: dto.approve ? 'APPROVED' : 'REJECTED', decidedBy: ctx.user.name, decidedAt: new Date() } });
-      if (!dto.approve) return;
-      if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
-        const allocation = await consumeLeave(tx, r.employeeId, r.leaveTypeId, r.startDate.getUTCFullYear(), num(r.days));
-        await tx.leaveRequest.update({ where: { id }, data: { allocation } });
-      }
-      const absType = await tx.absenceType.findUnique({ where: { code: r.leaveType.paid ? 'CONGE' : 'CONGE_SS' } });
-      const overlap = await tx.absence.findFirst({ where: { employeeId: r.employeeId, status: { not: 'REJECTED' }, date: { lte: r.endDate }, endDate: { gte: r.startDate } } });
-      if (overlap) throw new DomainError('DUPLICATE_ABSENCE', `An absence already exists on ${ymd(overlap.date)} — resolve it before approving`, 409);
-      await tx.absence.create({ data: { employeeId: r.employeeId, date: r.startDate, endDate: r.endDate, hours: num(r.days) * 8, source: 'LEAVE', absenceTypeId: absType?.id, status: 'APPROVED', justified: true, paid: r.leaveType.paid, leaveRequestId: r.id, dedupKey: `LEAVE|${r.id}`, notes: r.leaveType.name, createdBy: ctx.user.name } });
-      const shifts = await tx.scheduleAssignment.findMany({ where: { employeeId: r.employeeId, status: { not: 'CANCELLED' }, date: { gte: r.startDate, lte: r.endDate } } });
-      shifts.forEach((s) => conflicts.push(ymd(s.date)));
+      if (dto.approve) conflicts = await this.applyApproval(tx, r, ctx.user.name);
     });
     if (conflicts.length) await notifyRoles(ctx.db, ['PLANNER'], 'Congé approuvé sur postes planifiés', `${r.employee.matricule}: ${conflicts.join(', ')} — remplacement à prévoir`, '/planning/schedule', 'warning');
     await notifyEmployees(ctx.db, [r.employeeId], `Congé ${dto.approve ? 'approuvé' : 'refusé'}`, `${ymd(r.startDate)} → ${ymd(r.endDate)}`, '/hr/leave');
@@ -115,18 +178,7 @@ export class LeaveService {
     if (!r) throw notFound('Leave request');
     if (r.status === 'CANCELLED' || r.status === 'REJECTED') throw new DomainError('INVALID_STATE', 'Nothing to cancel', 409);
     await ctx.db.$transaction(async (tx) => {
-      if (r.status === 'APPROVED') {
-        const ab = await tx.absence.findUnique({ where: { dedupKey: `LEAVE|${r.id}` } });
-        if (ab?.transmittedAt) throw new DomainError('ALREADY_TRANSMITTED', 'Leave already transmitted to payroll; a regularisation is required', 409);
-        if (ab) await tx.absence.update({ where: { id: ab.id }, data: { status: 'REJECTED', dedupKey: `LEAVE|${r.id}#cancelled`, notes: 'Congé annulé' } });
-        if (num(r.leaveType.annualDays) > 0 || num(r.leaveType.accrualPerMonth) > 0) {
-          const alloc = (r.allocation as Record<string, number> | null) ?? { [r.startDate.getUTCFullYear()]: num(r.days) };
-          for (const [y, days] of Object.entries(alloc)) {
-            const b = await this.balance(tx, r.employeeId, r.leaveTypeId, Number(y));
-            await tx.leaveBalance.update({ where: { id: b.id }, data: { taken: Math.max(0, round2(num(b.taken) - days)) } });
-          }
-        }
-      }
+      if (r.status === 'APPROVED') await this.undoApproval(tx, r, 'cancelled');
       await tx.leaveRequest.update({ where: { id }, data: { status: 'CANCELLED', decidedBy: ctx.user.name, decidedAt: new Date() } });
     });
     await this.audit.log(ctx, 'CANCEL', 'leaveRequest', id, { status: r.status }, { status: 'CANCELLED' });
@@ -140,7 +192,9 @@ export class LeaveService {
       ctx.db.leaveRequest.count({ where }),
       ctx.db.leaveRequest.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * 50, take: 50, include: { employee: { select: { id: true, matricule: true, lastName: true, firstName: true } }, leaveType: { select: { code: true, name: true, paid: true } } } }),
     ]);
-    return serialize({ total, page, pageSize: 50, data }, DATE_ONLY);
+    // pending requests show the dates the employee is planned, so the planner can arrange a replacement before validating
+    const planned = await Promise.all(data.map((x) => x.status === 'REQUESTED' ? ctx.db.scheduleAssignment.findMany({ where: { employeeId: x.employeeId, status: { not: 'CANCELLED' }, date: { gte: x.startDate, lte: x.endDate } }, select: { date: true }, orderBy: { date: 'asc' } }) : []));
+    return serialize({ total, page, pageSize: 50, data: data.map((x, i) => ({ ...x, planned: planned[i].map((p) => ymd(p.date)) })) }, DATE_ONLY);
   }
 
   /** Per employee: earned / taken / remaining for N and N-1, and the N-2 carry-over (reliquat), for the annual paid leave. */
@@ -318,6 +372,8 @@ export class LeaveTrainingController {
   @Get('leave/requests') @Perm('leave.view') list(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.leave.list(ctx, q); }
   @Post('leave/requests') request(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.request(ctx, b); }
   @Post('leave/requests/:id/decide') @Perm('leave.validate') decide(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.leave.decide(ctx, id, b); }
+  @Get('leave/preview') preview(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.leave.preview(ctx, q); }
+  @Post('leave/requests/:id/update') @Perm('leave.validate') update(@C() ctx: Ctx, @Param('id') id: string, @Body() b: unknown) { return this.leave.update(ctx, id, b); }
   @Post('leave/requests/:id/cancel') @Perm('leave.update') cancel(@C() ctx: Ctx, @Param('id') id: string) { return this.leave.cancel(ctx, id); }
   @Post('leave/accrue') @Perm('leave.validate') accrue(@C() ctx: Ctx, @Body() b: unknown) { return this.leave.accrue(ctx, b); }
   @Get('leave/summary') @Perm('leave.view') summary(@C() ctx: Ctx, @Query() q: Record<string, string>) { return this.leave.summary(ctx, q); }

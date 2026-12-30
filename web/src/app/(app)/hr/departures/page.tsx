@@ -36,11 +36,18 @@ export default function Page() {
           <Field label={t('f.reason')} required><Select value={f.reason} onChange={(e) => setF({ ...f, reason: e.target.value })} options={['RESIGNATION', 'DISMISSAL', 'CDD_END', 'RETIREMENT', 'MUTUAL', 'DEATH', 'OTHER'].map((x) => ({ value: x, label: t(`e.${x}`) }))} /></Field>
           <Field label="Notification / Notice"><Input type="date" value={f.noticeDate ?? ''} onChange={(e) => setF({ ...f, noticeDate: e.target.value || undefined })} /></Field>
           <Field label={t('f.exitDate')} required><Input type="date" value={f.exitDate} onChange={(e) => setF({ ...f, exitDate: e.target.value })} /></Field>
+          <p className="rounded-md border border-navy-100 bg-white px-3 py-2 text-xs text-navy">ℹ {t('p.dep.help')}</p>
+          <div className="grid grid-cols-2 gap-3">
+            {(['noticeDays', 'noticeRetainedDays', 'retirementAmount', 'otherAmount'] as const).map((k) => <Field key={k} label={t(`p.dep.${k === 'retirementAmount' ? 'retirement' : k === 'otherAmount' ? 'other' : k}`)}><Input type="number" min={0} value={f[k] ?? ''} onChange={(e) => setF({ ...f, [k]: e.target.value === '' ? undefined : Number(e.target.value) })} /></Field>)}
+          </div>
           <Field label={t('f.notes')}><Textarea value={f.notes ?? ''} onChange={(e) => setF({ ...f, notes: e.target.value })} /></Field>
         </div>}
       </Drawer>
       <Drawer open={!!detail} onClose={() => setDetail(null)} title={t('c.details')}>
-        {detail && <pre className="whitespace-pre-wrap rounded bg-pale p-3 text-xs">{JSON.stringify(detail.calculationDetail ?? { info: t('c.noAccess') }, null, 2)}</pre>}
+        {detail && (detail.calculationDetail ? <div className="space-y-3">
+          <table className="w-full text-sm"><tbody>{([['p.dep.avg', detail.calculationDetail.averageGross12m], ['p.dep.leaveComp', detail.leaveCompensation], ['p.dep.severance', detail.indemnityAmount], ['p.dep.notice', detail.noticeAmount], ['p.dep.noticeRetained', detail.noticeRetainedAmount ? -detail.noticeRetainedAmount : 0], ['p.dep.retirement', detail.retirementAmount], ['p.dep.other', detail.otherAmount], ['p.dep.total', detail.finalSettlement]] as [string, any][]).map(([k, v], i, all) => <tr key={k} className={i === all.length - 1 ? 'border-t font-semibold' : 'border-b border-slate-100'}><td className="py-1.5 text-slate-600">{t(k)}</td><td className="py-1.5 text-end">{v === undefined || v === null ? '—' : fmt.money(v)}</td></tr>)}</tbody></table>
+          <pre className="whitespace-pre-wrap rounded bg-pale p-3 text-xs">{JSON.stringify(detail.calculationDetail, null, 2)}</pre>
+        </div> : <p className="text-sm text-slate-500">{t('c.noAccess')}</p>)}
       </Drawer>
     </Guard>
   );

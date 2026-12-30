@@ -8,6 +8,8 @@ import { applyImport } from '../modules/imports-apply';
 import { ControlDb } from '../tenancy/control-db.service';
 import { relocateDemoSites, simulateDemoGps } from '../seed/demo-geo';
 import { expiringDocuments } from '../modules/employees';
+import { probationDue } from '../modules/contracts';
+import { ymd } from '../common/dates';
 import { notifyRoles } from '../modules/shared';
 
 export interface TenantJob { tenant: string; userName: string; [k: string]: unknown }
@@ -68,7 +70,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     this.startDocumentAlerts();
   }
 
-  /** Once a day per organisation: notify HR of identity / permit documents expired or expiring within 30 days. */
+  /** Once a day per organisation: notify HR of identity / permit documents expired or expiring within 30 days, and of probation periods to renew or confirm. */
   private startDocumentAlerts() {
     const tick = async () => {
       const today = new Date().toISOString().slice(0, 10);
@@ -79,6 +81,8 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
           if (last?.value === today) continue;
           const docs = await expiringDocuments(db, 30, { sensitive: true });
           if (docs.length) await notifyRoles(db, ['HR_MANAGER', 'HR_OFFICER'], `${docs.length} document(s) expiré(s) ou à renouveler sous 30 jours`, docs.slice(0, 5).map((x) => `${x.employee.matricule} ${x.kind} ${x.expiresAt}`).join(' · '), '/hr/overview', docs.some((x) => x.expired) ? 'warning' : 'info');
+          const prob = await probationDue(db, 15);
+          if (prob.length) await notifyRoles(db, ['HR_MANAGER', 'HR_OFFICER'], `${prob.length} période(s) d’essai à renouveler ou à valider`, prob.slice(0, 5).map((c) => `${c.employee.matricule} ${c.employee.lastName} : ${ymd((c.probationRenewedUntil ?? c.probationEndDate)!)}`).join(' · '), '/hr/contracts', 'warning');
           await db.setting.upsert({ where: { key: 'alerts.documents.lastRun' }, update: { value: today }, create: { key: 'alerts.documents.lastRun', value: today } });
         } catch (e) { this.log.warn(`document alerts ${t.code}: ${(e as Error).message}`); }
       }

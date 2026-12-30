@@ -10,6 +10,17 @@ import { RefSelect, ResourceView } from '@/components/resource';
 import { Guard } from '@/components/shell';
 import { PageHeader } from '@/components/ui';
 
+/** Working days, remaining balance and planned days of the dates being entered. */
+function LeavePreview({ v }: { v: any }) {
+  const { t, fmt } = useI18n();
+  const ok = v?.employeeId && v.startDate >= '1900' && v.endDate >= '1900';
+  const { data } = useFetch<any>(ok ? 'leave/preview' : null, ok ? { employeeId: v.employeeId, leaveTypeId: v.leaveTypeId, startDate: v.startDate, endDate: v.endDate } : undefined);
+  if (!ok || !data) return null;
+  return <div className="space-y-1 rounded-md border border-navy-100 bg-white px-3 py-2 text-sm">
+    <p><b>{fmt.num(data.days, 1)}</b> {t('p.leave.preview')}{data.available !== null && <> · {t('p.leave.balance')} : <b className={data.days > data.available ? 'text-crit-600' : 'text-teal-700'}>{fmt.num(data.available, 1)}</b></>}</p>
+    {data.planned.length > 0 && <p className="text-xs text-amber-700">⚠ {t('p.leave.planned')} : {data.planned.map((x: string) => fmt.date(x)).join(', ')}</p>}
+  </div>;
+}
 function Requests() {
   const { t, fmt } = useI18n();
   const { can, me } = useSession();
@@ -18,6 +29,7 @@ function Requests() {
   const [page, setPage] = useState(1);
   const { data, loading, error, reload } = useFetch<any>('leave/requests', { status, page });
   const [f, setF] = useState<any>(null);
+  const [edit, setEdit] = useState<any>(null);
   return (
     <Card pad={false} title={t('nav.leave')} actions={<>
       <Select aria-label={t('f.status')} value={status} onChange={(e) => { setPage(1); setStatus(e.target.value); }} options={['REQUESTED', 'APPROVED', 'REJECTED', 'CANCELLED'].map((s) => ({ value: s, label: t(`e.${s}`) }))} placeholder={t('c.all')} className="w-40" />
@@ -28,10 +40,11 @@ function Requests() {
           { key: 'e', label: t('c.employee'), render: (r: any) => `${r.employee.matricule} ${r.employee.lastName} ${r.employee.firstName}` },
           { key: 't', label: t('f.leaveTypeId'), render: (r: any) => `${r.leaveType.name}${r.leaveType.paid ? '' : ' (' + t('e.false') + ' ' + t('f.paid') + ')'}` },
           { key: 's', label: t('c.from'), render: (r: any) => fmt.date(r.startDate) }, { key: 'e2', label: t('c.to'), render: (r: any) => fmt.date(r.endDate) },
-          { key: 'days', label: t('f.days'), align: 'end' }, { key: 'reason', label: t('f.reason') }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> },
+          { key: 'days', label: t('f.days'), align: 'end' }, { key: 'pl', label: t('nav.schedule'), render: (r: any) => r.planned?.length ? <span className="text-xs text-amber-700" title={r.planned.join(', ')}>⚠ {r.planned.length} j</span> : null }, { key: 'reason', label: t('f.reason') }, { key: 'status', label: t('f.status'), render: (r: any) => <StatusBadge value={r.status} /> },
           { key: 'a', label: '', render: (r: any) => <div className="flex gap-1">
             {r.status === 'REQUESTED' && can('leave.validate') && <><Button size="sm" variant="teal" onClick={async () => { try { const x = await api.post(`leave/requests/${r.id}/decide`, { approve: true }); toast.push(x.planningConflicts?.length ? `${t('c.done')} — ⚠ ${x.planningConflicts.join(', ')}` : t('c.done'), x.planningConflicts?.length ? 'warn' : 'ok'); reload(); } catch (e) { toast.error(e); } }}>{t('c.approve')}</Button>
               <Button size="sm" variant="ghost" onClick={() => api.post(`leave/requests/${r.id}/decide`, { approve: false }).then(reload).catch(toast.error)}>{t('c.reject')}</Button></>}
+            {['REQUESTED', 'APPROVED'].includes(r.status) && can('leave.validate') && <Button size="sm" variant="ghost" onClick={() => setEdit({ id: r.id, employeeId: r.employee.id, leaveTypeId: r.leaveTypeId, startDate: r.startDate, endDate: r.endDate, reason: r.reason ?? '' })}>{t('c.edit')}</Button>}
             {['REQUESTED', 'APPROVED'].includes(r.status) && can('leave.update') && <Button size="sm" variant="ghost" onClick={() => api.post(`leave/requests/${r.id}/cancel`).then(reload).catch(toast.error)}>{t('c.cancel')}</Button>}
           </div> },
         ]} />
@@ -43,7 +56,17 @@ function Requests() {
           <Field label={t('f.leaveTypeId')} required><RefSelect resource="leave-types" value={f.leaveTypeId} onChange={(v) => setF({ ...f, leaveTypeId: v })} /></Field>
           <Field label={t('f.startDate')} required><Input type="date" value={f.startDate ?? ''} onChange={(e) => setF({ ...f, startDate: e.target.value })} /></Field>
           <Field label={t('f.endDate')} required><Input type="date" value={f.endDate ?? ''} onChange={(e) => setF({ ...f, endDate: e.target.value })} /></Field>
+          <LeavePreview v={f} />
           <Field label={t('f.reason')}><Textarea value={f.reason ?? ''} onChange={(e) => setF({ ...f, reason: e.target.value })} /></Field>
+        </div>}
+      </Drawer>
+      <Drawer open={!!edit} onClose={() => setEdit(null)} title={t('p.leave.edit')} footer={<><Button onClick={() => setEdit(null)}>{t('c.cancel')}</Button><Button variant="primary" onClick={async () => { try { const x = await api.post(`leave/requests/${edit.id}/update`, { startDate: edit.startDate, endDate: edit.endDate, reason: edit.reason }); toast.push(x.planningConflicts?.length ? `${t('c.saved')} — ⚠ ${x.planningConflicts.join(', ')}` : t('c.saved'), x.planningConflicts?.length ? 'warn' : undefined); setEdit(null); reload(); } catch (e) { toast.error(e); } }}>{t('c.save')}</Button></>}>
+        {edit && <div className="space-y-3">
+          <p className="text-xs text-slate-600">ℹ {t('p.leave.editHelp')}</p>
+          <Field label={t('f.startDate')} required><Input type="date" value={edit.startDate} onChange={(e) => setEdit({ ...edit, startDate: e.target.value })} /></Field>
+          <Field label={t('f.endDate')} required><Input type="date" value={edit.endDate} onChange={(e) => setEdit({ ...edit, endDate: e.target.value })} /></Field>
+          <LeavePreview v={edit} />
+          <Field label={t('f.reason')}><Textarea value={edit.reason} onChange={(e) => setEdit({ ...edit, reason: e.target.value })} /></Field>
         </div>}
       </Drawer>
     </Card>

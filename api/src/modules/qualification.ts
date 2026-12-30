@@ -6,10 +6,12 @@ import { C, Ctx, Perm } from '../common/context';
 import { parse, zDate } from '../common/validation';
 import { DomainError, notFound } from '../common/errors';
 import { AuditService } from '../common/audit.service';
-import { d, minutesBetween, utcToLocalHm, ymd } from '../common/dates';
+import { addDays, d, daysBetweenInclusive, minutesBetween, utcToLocalHm, ymd } from '../common/dates';
 import { num, round2 } from '../common/num';
 import { DATE_ONLY, employeeScope, serialize } from '../resources/resource.service';
 import type { TenantDb } from '../tenancy/tenant-clients.service';
+import { compare } from './attendance';
+import { averageGross, paramMap } from './payroll-engine';
 
 const Decision = z.object({
   decision: z.enum(['APPROVED', 'REJECTED']), absenceTypeId: z.string().uuid().optional(), justified: z.boolean().optional(), paid: z.boolean().optional(),
@@ -220,21 +222,70 @@ export class QualificationService {
 
 /**
  * Payroll interface. ONLY:
- *  - absences with status APPROVED and paid=false  → deduction variable (hours)
+ *  - absences with status APPROVED and paid=false  → deduction (+ allowance of the absence type); only the part inside the period
+ *  - paid leave (absence type CONGE) → leave days deducted and paid at the average gross of the last 12 months
+ *  - recorded late arrivals (shift without absence) → lateness deduction
  *  - overtime with status VALIDATED and treatment PAYABLE → overtime variables per bucket
+ *  - validated departures leaving in the period → end-of-contract indemnities
  * Each produces a variable with a deterministic idempotencyKey; re-running never duplicates.
  */
 export async function transmitToPayroll(db: TenantDb, periodId: string, by: string) {
   const period = await db.payrollPeriod.findUnique({ where: { id: periodId } });
   if (!period) throw notFound('Payroll period');
   if (period.status === 'CLOSED') throw new DomainError('PAYROLL_PERIOD_LOCKED', 'The payroll period is closed', 423);
-  const absences = await db.absence.findMany({ where: { status: 'APPROVED', paid: false, date: { gte: period.startDate, lte: period.endDate } }, include: { absenceType: true } });
+  const absences = await db.absence.findMany({ where: { status: 'APPROVED', date: { lte: period.endDate }, endDate: { gte: period.startDate }, OR: [{ paid: false }, { absenceType: { code: 'CONGE' } }] }, include: { absenceType: true } });
   const overtime = await db.overtime.findMany({ where: { status: 'VALIDATED', treatment: 'PAYABLE', date: { gte: period.startDate, lte: period.endDate } } });
   const vars: Prisma.PayrollVariableCreateManyInput[] = [];
+  const v = (employeeId: string, rubricCode: string, source: string, sourceRef: string, key: string, q: { quantity?: number; amount?: number }) =>
+    vars.push({ periodId, employeeId, rubricCode, ...q, source, sourceRef, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: key, createdBy: by });
+  const params = await paramMap(db, period.endDate);
+  const daysPerMonth = params.get('DAYS_PER_MONTH', 30), hoursPerMonth = params.get('HOURS_PER_MONTH', 208);
+  const periodDays = daysBetweenInclusive(period.startDate, period.endDate);
+  // calendar days of the period → hours of the hourly rubrics, so that a whole month deducts exactly one month of salary
+  const dayHours = (days: number) => round2((Math.min(days >= periodDays ? daysPerMonth : days, daysPerMonth) * hoursPerMonth) / daysPerMonth);
+  const avg = new Map<string, number | null>();
   for (const a of absences) {
-    vars.push({ periodId, employeeId: a.employeeId, rubricCode: a.absenceType?.payrollRubricCode || 'ABS_NP', quantity: num(a.hours), source: 'ABSENCE', sourceRef: a.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `ABS:${a.id}`, createdBy: by });
-    // absence types configured with an allowance (e.g. sickness) trigger it on the same hours
-    if (a.absenceType?.indemnityRubricCode) vars.push({ periodId, employeeId: a.employeeId, rubricCode: a.absenceType.indemnityRubricCode, quantity: num(a.hours), source: 'ABSENCE', sourceRef: a.id, status: 'APPROVED', approvedBy: by, approvedAt: new Date(), idempotencyKey: `IND:${a.id}`, createdBy: by });
+    const code = a.absenceType?.code;
+    const from = a.date > period.startDate ? a.date : period.startDate, to = a.endDate < period.endDate ? a.endDate : period.endDate;
+    const days = daysBetweenInclusive(from, to);
+    // an absence inside one period keeps its historical keys; a longer one gets one set of keys per period
+    const sfx = a.date >= period.startDate && a.endDate <= period.endDate ? '' : `:${period.code}`;
+    // a one-day absence keeps its hours (partial absences); several days (or leave) count in calendar days
+    const hours = a.date.getTime() === a.endDate.getTime() && code !== 'CONGE' ? num(a.hours) : dayHours(days);
+    if (code === 'CONGE') {
+      if (!avg.has(a.employeeId)) avg.set(a.employeeId, await averageGross(db, a.employeeId, period.startDate));
+      const g = avg.get(a.employeeId);
+      if (g === null || g === undefined) continue; // no payslip history yet: the salary simply continues during the leave
+      const q = Math.min(days >= periodDays ? daysPerMonth : days, daysPerMonth);
+      v(a.employeeId, 'ABS_CP', 'ABSENCE', a.id, `ABS:${a.id}${sfx}`, { quantity: hours });
+      v(a.employeeId, 'IND_CP', 'ABSENCE', a.id, `CP:${a.id}${sfx}`, { amount: round2((q * g) / daysPerMonth) });
+      continue;
+    }
+    v(a.employeeId, a.absenceType?.payrollRubricCode || 'ABS_NP', 'ABSENCE', a.id, `ABS:${a.id}${sfx}`, { quantity: hours });
+    // allowance of the absence type (sickness, work accident, maternity) on the same hours
+    let indemnity = hours;
+    if (code === 'MATERNITE') { // first MATERNITY_PAID_DAYS days at 50 %, then 0 %
+      const lastPaid = addDays(a.date, params.get('MATERNITY_PAID_DAYS', 98) - 1);
+      const paidDays = lastPaid < from ? 0 : daysBetweenInclusive(from, lastPaid < to ? lastPaid : to);
+      indemnity = paidDays === days ? hours : dayHours(paidDays);
+    }
+    if (a.absenceType?.indemnityRubricCode && indemnity > 0) v(a.employeeId, a.absenceType.indemnityRubricCode, 'ABSENCE', a.id, `IND:${a.id}${sfx}`, { quantity: indemnity });
+  }
+  // lateness: minutes after the planned start, unless the shift already carries an absence (replaced agent)
+  const lates = await db.attendanceEvent.findMany({ where: { type: 'LATE_ARRIVAL', status: { notIn: ['SUPERSEDED', 'REJECTED'] }, assignmentId: { not: null }, date: { gte: period.startDate, lte: period.endDate } }, include: { assignment: { include: { events: true, absences: { where: { status: { not: 'REJECTED' } }, select: { id: true } } } } } });
+  const lateDone = new Set<string>();
+  for (const e of lates) {
+    const a = e.assignment;
+    if (!a || a.status === 'CANCELLED' || a.absences.length || lateDone.has(a.id)) continue;
+    lateDone.add(a.id);
+    const late = compare(a, a.events, false).lateMinutes;
+    if (late > 0) v(a.employeeId, 'RETARD', 'LATENESS', a.id, `LATE:${a.id}`, { quantity: round2(late / 60) });
+  }
+  // final settlement on the exit payslip
+  const departures = await db.departure.findMany({ where: { status: 'VALIDATED', exitDate: { gte: period.startDate, lte: period.endDate } } });
+  for (const dp of departures) {
+    const parts: [string, Prisma.Decimal][] = [['IND_CP_SOLDE', dp.leaveCompensation], ['IND_LIC', dp.indemnityAmount], ['IND_PREAVIS', dp.noticeAmount], ['RET_PREAVIS', dp.noticeRetainedAmount], ['IND_RETRAITE', dp.retirementAmount], ['IND_AUTRE', dp.otherAmount]];
+    for (const [code, amount] of parts) if (num(amount) > 0) v(dp.employeeId, code, 'DEPARTURE', dp.id, `DEP:${dp.id}:${code}`, { amount: num(amount) });
   }
   for (const o of overtime) {
     const ratio = o.excessMinutes ? (o.validatedMinutes ?? o.excessMinutes) / o.excessMinutes : 0;

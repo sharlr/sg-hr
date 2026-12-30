@@ -144,16 +144,18 @@ function Progress({ a, reload }: { a: any; reload: () => void }) {
   const toast = useToast();
   const save = async (body: any) => { try { await api.post(`recruitment/applications/${a.id}/progress`, body); toast.push(t('c.saved')); reload(); } catch (e) { toast.error(e); } };
   const edit = can('recruitment.update');
+  // date inputs save once the date is complete, never while the year is being typed (0002, 0020…)
+  const onDate = (old: string | null | undefined, put: (v: string | null) => void) => (e: React.ChangeEvent<HTMLInputElement>) => { const v = e.target.value || null; if (v !== (old ?? null) && (!v || /^(19|20|21)\d{2}-\d{2}-\d{2}$/.test(v))) put(v); };
   if (a.status === 'WRITTEN_TEST') return <Card title={t('p.rec.s4')}>
     <div className="grid grid-cols-2 gap-3">
       <Field label={`${t('f.testScore')} /20`}><Input type="number" min={0} max={20} defaultValue={a.testScore ?? ''} disabled={!edit} onBlur={(e) => e.target.value !== String(a.testScore ?? '') && save({ testScore: e.target.value === '' ? null : Number(e.target.value) })} /></Field>
-      <Field label={t('f.date')}><Input type="date" defaultValue={a.testDate ?? ''} disabled={!edit} onChange={(e) => save({ testDate: e.target.value || null })} /></Field>
+      <Field label={t('f.date')}><Input key={a.testDate ?? ''} type="date" defaultValue={a.testDate ?? ''} disabled={!edit} onChange={onDate(a.testDate, (v) => save({ testDate: v }))} /></Field>
     </div>
   </Card>;
   return <Card title={t('p.rec.s5')}>
     <div className="space-y-2">{TRAININGS.map((k) => ({ k, planned: a.candidate.trainingAttendance?.find((x: any) => x.session.kind === k && x.session.status !== 'COMPLETED')?.session })).map(({ k, planned }) => <div key={k} className="flex flex-wrap items-center gap-3">
       <span className={`w-64 text-sm ${a.trainings?.[k] ? 'font-medium text-teal-800' : 'text-slate-700'}`}>{a.trainings?.[k] ? '✓' : '○'} {t(`p.rec.tr.${k}`)}</span>
-      <Input type="date" className="w-44" aria-label={t(`p.rec.tr.${k}`)} value={a.trainings?.[k] ?? ''} disabled={!edit} onChange={(e) => save({ trainings: { [k]: e.target.value || null } })} />{planned && !a.trainings?.[k] && <Badge tone="warn">{t('p.trn.PLANNED')} {fmt.date(planned.startDate)}</Badge>}
+      <Input key={a.trainings?.[k] ?? ''} type="date" className="w-44" aria-label={t(`p.rec.tr.${k}`)} defaultValue={a.trainings?.[k] ?? ''} disabled={!edit} onChange={onDate(a.trainings?.[k], (v) => save({ trainings: { [k]: v } }))} />{planned && !a.trainings?.[k] && <Badge tone="warn">{t('p.trn.PLANNED')} {fmt.date(planned.startDate)}</Badge>}
     </div>)}</div>
     <p className="mt-2 text-xs text-slate-500">{t('p.rec.trainingsHint')}</p>
   </Card>;

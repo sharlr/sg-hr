@@ -382,6 +382,8 @@ model Contract {
   startDate        DateTime            @db.Date
   endDate          DateTime?           @db.Date
   probationEndDate DateTime?           @db.Date
+  probationRenewedUntil DateTime?      @db.Date // probation renewed until this date
+  probationStatus  String? // RENEWED, CONFIRMED
   baseSalary       Decimal             @db.Decimal(14, 2)
   weeklyHours      Decimal             @default(48) @db.Decimal(5, 2)
   jobTitle         String?
@@ -448,6 +450,12 @@ model Departure {
   indemnityAmount   Decimal   @default(0) @db.Decimal(14, 2)
   leaveCompensation Decimal   @default(0) @db.Decimal(14, 2)
   finalSettlement   Decimal   @default(0) @db.Decimal(14, 2)
+  noticeDays        Decimal?  @db.Decimal(6, 2) // notice not worked, paid to the employee
+  noticeAmount      Decimal   @default(0) @db.Decimal(14, 2)
+  noticeRetainedDays Decimal? @db.Decimal(6, 2) // notice not given by the employee, deducted
+  noticeRetainedAmount Decimal @default(0) @db.Decimal(14, 2)
+  retirementAmount  Decimal   @default(0) @db.Decimal(14, 2)
+  otherAmount       Decimal   @default(0) @db.Decimal(14, 2)
   calculationDetail Json?
   status            String    @default("DRAFT") // DRAFT, VALIDATED, CLOSED
   accessDeactivated Boolean   @default(false)

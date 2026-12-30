@@ -10,5 +10,6 @@ export function parse<T extends ZodTypeAny>(schema: T, body: unknown): z.infer<T
   }
   return r.data;
 }
-export const zDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD');
+// a year being typed (0002, 0020…) or an impossible date is refused
+export const zDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD').refine((v) => v >= '1900' && v < '2200' && !isNaN(Date.parse(v)), 'Invalid date');
 export const zId = z.string().uuid();
